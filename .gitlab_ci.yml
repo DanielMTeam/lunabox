@@ -1,0 +1,17 @@
+image: debian:bookworm-slim
+
+stages:
+  - build
+
+build-job:
+  stage: build
+  before_script:
+    - apt-get update -y
+    - apt-get install -y --no-install-recommends make g++-mingw-w64-i686 win-iconv-mingw-w64-dev
+  script:
+    - make fullbuild
+  artifacts:
+    name: "lunastore-windows-x86"
+    paths:
+      - lunastore.exe
+    expire_in: 1 week
