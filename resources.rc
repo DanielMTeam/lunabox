@@ -1,0 +1,97 @@
+#include <windows.h>
+#include "resource.h"
+1 24 "app.manifest"
+1 ICON "icon.ico"
+
+
+#ifndef LANG_KAZAKH
+#define LANG_KAZAKH 0x3f
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     1,0,0,0
+PRODUCTVERSION  1,0,0,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        // 040904B0 specifies US English, Unicode. 
+        // For Russian, use "041904B0"
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "LunaStore Team"
+            VALUE "FileDescription",  "Companion App for LunaStore"
+            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "InternalName",     "lunastore"
+            VALUE "LegalCopyright",   "Copyright (C) 2026"
+            VALUE "OriginalFilename", "lunastore.exe"
+            VALUE "ProductName",      "LunaStore Companion"
+            VALUE "ProductVersion",   "1.0.0.0"
+        END
+    END
+END
+
+// Translation section
+// English (US)
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+STRINGTABLE
+BEGIN
+    IDS_TITLE "LunaStore Companion"
+    IDS_ICL_DOWNLOAD "Downloading..."
+    IDS_ICL_OPENING "Opening file..."
+    IDS_ICL_FAILDOWNLOAD "Failed to download."
+    IDS_ICL_FAILTMPFIND "Failed to find the temp folder."
+    IDS_FIND_IN_LUNASTORE "Find in LunaStore"
+END
+
+// Russian
+LANGUAGE LANG_RUSSIAN, SUBLANG_DEFAULT
+STRINGTABLE
+BEGIN
+    IDS_TITLE "Компаньон LunaStore"
+    IDS_ICL_DOWNLOAD "Загрузка..."
+    IDS_ICL_OPENING "Запуск..."
+    IDS_ICL_FAILDOWNLOAD "Ошибка загрузки."
+    IDS_ICL_FAILTMPFIND "Не удалось найти папку temp."
+    IDS_FIND_IN_LUNASTORE "Найти в LunaStore"
+END
+
+// Ukrainian
+LANGUAGE LANG_UKRAINIAN, SUBLANG_DEFAULT
+STRINGTABLE
+BEGIN
+    IDS_TITLE "Компаньон LunaStore"
+    IDS_ICL_DOWNLOAD "Загрузка..."
+    IDS_ICL_OPENING "Запуск..."
+    IDS_ICL_FAILDOWNLOAD "Ошибка загрузки."
+    IDS_ICL_FAILTMPFIND "Не удалось найти папку temp."
+    IDS_FIND_IN_LUNASTORE "Найти в LunaStore"
+END
+
+// Belarusian
+LANGUAGE LANG_BELARUSIAN, SUBLANG_DEFAULT
+STRINGTABLE
+BEGIN
+    IDS_TITLE "Компаньон LunaStore"
+    IDS_ICL_DOWNLOAD "Загрузка..."
+    IDS_ICL_OPENING "Запуск..."
+    IDS_ICL_FAILDOWNLOAD "Ошибка загрузки."
+    IDS_ICL_FAILTMPFIND "Не удалось найти папку temp."
+    IDS_FIND_IN_LUNASTORE "Найти в LunaStore"
+END
+
+// Kazakh
+LANGUAGE LANG_KAZAKH, SUBLANG_DEFAULT
+STRINGTABLE
+BEGIN
+    IDS_TITLE "Компаньон LunaStore"
+    IDS_ICL_DOWNLOAD "Загрузка..."
+    IDS_ICL_OPENING "Запуск..."
+    IDS_ICL_FAILDOWNLOAD "Ошибка загрузки."
+    IDS_ICL_FAILTMPFIND "Не удалось найти папку temp."
+    IDS_FIND_IN_LUNASTORE "Найти в LunaStore"
+END
