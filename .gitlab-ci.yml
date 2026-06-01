@@ -4,8 +4,6 @@ stages:
 build-job:
   stage: build
   image: debian:bookworm-slim
-  tags:
-    - docker
   before_script:
     - apt-get update -y
     - apt-get install -y --no-install-recommends make g++-mingw-w64-i686
