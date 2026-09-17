@@ -1,0 +1,36 @@
+name: Build LunaBox
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW Win32 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-i686-win32 g++-mingw-w64-i686-win32 binutils-mingw-w64-i686
+          sudo update-alternatives --set i686-w64-mingw32-gcc /usr/bin/i686-w64-mingw32-gcc-win32
+          sudo update-alternatives --set i686-w64-mingw32-g++ /usr/bin/i686-w64-mingw32-g++-win32
+
+      - name: Verify MinGW Win32 compiler
+        run: |
+          i686-w64-mingw32-g++ -v 2>&1 | grep 'Thread model: win32'
+          printf '' | i686-w64-mingw32-g++ -dM -E -x c++ - | grep '^#define __MSVCRT__ 1$'
+
+      - name: Build executable
+        run: make -C src fullbuild
+
+      - name: Upload lunabox.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: lunabox.exe
+          path: src/lunabox.exe
+          if-no-files-found: error

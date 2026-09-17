@@ -1,0 +1,26 @@
+#include "main.hpp"
+
+extern HWND WindowHandle;
+
+INT WINAPI InitGUI(HINSTANCE Instance, INT ShowCmd);
+
+extern std::wstring g_ContentLanguage;
+extern int g_CacheMode;
+void ClearLunaBoxCache();
+VOID WINAPI UpdateUILanguage();
+HFONT WINAPI CreateUIFont(INT Height);
+
+#define BUTTON_INSTALL 101
+#define BUTTON_REFRESH 102
+#define BUTTON_SETTINGS 103
+#define BUTTON_SEARCH 104
+#define BUTTON_EXIT 105
+#define BUTTON_ABOUT 106
+#define BUTTON_STATUSBAR 107
+#define BUTTON_SEARCHFOCUS 108
+#define BUTTON_OPEN_STORE 109
+#define BUTTON_EXPAND_DETAILS 110
+#define BUTTON_SCREENSHOT_NEXT 112
+#define BUTTON_UNINSTALL 113
+#define BUTTON_MODIFY 114
+#define BUTTON_OPEN_LOCATION 115

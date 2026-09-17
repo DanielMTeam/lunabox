@@ -1,7 +1,27 @@
 #include <windows.h>
 #include "resource.h"
+#include "res.hpp"
 1 24 "app.manifest"
 1 ICON "icon.ico"
+IDR_CACERT RCDATA "third_party/cacert/cacert.pem"
+IDR_RUNABOX_SOUND WAVE "res/runabox.wav"
+
+IDI_LOGO ICON "icon.ico"
+IDI_SETUP ICON "res/Emulator.ico"
+IDI_SETTINGS ICON "res/Settings.ico"
+IDI_REFRESH ICON "res/Refresh.ico"
+IDI_GAMES ICON "res/Game.ico"
+IDI_GRAPHICS ICON "res/Draw.ico"
+IDI_GLOBE ICON "res/Internet.ico"
+IDI_MEDIA ICON "res/Media.ico"
+IDI_DOCUMENT ICON "res/Star.ico"
+IDI_QUESTIONMARK ICON "res/Other.ico"
+IDI_PROGRAMMING ICON "res/Programming.ico"
+IDI_THEMES ICON "res/Theme.ico"
+IDI_TOOLS ICON "res/Utility.ico"
+IDI_PROGRAMS ICON "res/System.ico"
+IDI_CHECKLIST ICON "res/Office.ico"
+
 
 
 #ifndef LANG_KAZAKH
@@ -24,14 +44,18 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName",      "LunaStore Team"
-            VALUE "FileDescription",  "Companion App for LunaStore"
+            VALUE "FileDescription",  "LunaBox - Desktop client for LunaStore"
             VALUE "FileVersion",      "1.0.0.0"
             VALUE "InternalName",     "lunastore"
             VALUE "LegalCopyright",   "Copyright (C) 2026"
             VALUE "OriginalFilename", "lunastore.exe"
-            VALUE "ProductName",      "LunaStore Companion"
+            VALUE "ProductName",      "LunaBox"
             VALUE "ProductVersion",   "1.0.0.0"
         END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
     END
 END
 
@@ -40,7 +64,7 @@ END
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 STRINGTABLE
 BEGIN
-    IDS_TITLE "LunaStore Companion"
+    IDS_TITLE "LunaBox"
     IDS_ICL_DOWNLOAD "Downloading..."
     IDS_ICL_OPENING "Opening file..."
     IDS_ICL_FAILDOWNLOAD "Failed to download."
