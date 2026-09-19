@@ -58,12 +58,13 @@ HWND g_WindowHandle = NULL,
     g_StatusHandle = NULL;
 
 static HTREEITEM g_AvailableRoot = NULL;
+static HTREEITEM g_SelectedRoot = NULL;
 
 static HTREEITEM g_InstalledRoot = NULL,
     g_InstalledSystemNode = NULL,
     g_InstalledLunaBoxNode = NULL;
 
-static bool g_InstalledView = false;
+static int g_AppListMode = AppListMode_Available;
 static volatile LONG g_InstalledLoadInProgress = 0;
 static volatile LONG g_InstalledIconLoaderRunning = 0;
 
@@ -193,7 +194,7 @@ static VOID WINAPI BuildToolbarButtons() {
 
     CONST DWORD ButtonStyle = BTNS_AUTOSIZE;
 
-    if (!g_InstalledView) {
+    if (g_AppListMode == AppListMode_Available) {
         TBBUTTON TbButtons[] = {
             {g_ToolbarInstallIcon, BUTTON_INSTALL, TBSTATE_ENABLED, ButtonStyle, {0}, 0, (INT_PTR)l10n::Tr(STR_INSTALL)},
             {g_ToolbarRefreshIcon, BUTTON_REFRESH, TBSTATE_ENABLED, ButtonStyle, {0}, 0, (INT_PTR)l10n::Tr(STR_REFRESH)},
@@ -1242,7 +1243,7 @@ static void StartInstalledIconLoader(HWND window) {
 }
 
 static const InstalledApp* SelectedInstalledApp() {
-    if (!g_InstalledView || !g_ListViewHandle) return NULL;
+    if (g_AppListMode != AppListMode_InstalledInSystem || !g_ListViewHandle) return NULL;
     INT selected = ListView_GetNextItem(g_ListViewHandle, -1, LVNI_SELECTED);
     if (selected < 0)
         selected = ListView_GetNextItem(g_ListViewHandle, -1, LVNI_FOCUSED);
@@ -1258,7 +1259,7 @@ static const InstalledApp* SelectedInstalledApp() {
 }
 
 static VOID WINAPI SetInstalledToolbarState() {
-    if (!g_ToolbarHandle || !g_InstalledView) return;
+    if (!g_ToolbarHandle || g_AppListMode != AppListMode_InstalledInSystem) return;
     const InstalledApp* app = SelectedInstalledApp();
     BOOL uninstallOk = app && (!app->uninstallString.empty() || !app->quietUninstallString.empty());
     BOOL modifyOk = app && !app->modifyPath.empty();
@@ -1287,8 +1288,8 @@ static VOID WINAPI ApplyAppColumns() {
 }
 
 static VOID WINAPI LeaveInstalledView() {
-    if (!g_InstalledView) return;
-    g_InstalledView = false;
+    if (g_AppListMode == AppListMode_Available) return;
+    g_AppListMode = AppListMode_Available;
     g_InstalledApps.clear();
     g_DetailsVisible = FALSE;
     g_DetailsExpanded = FALSE;
@@ -1299,8 +1300,8 @@ static VOID WINAPI LeaveInstalledView() {
 }
 
 static VOID WINAPI EnterInstalledView(HWND window) {
-    if (g_InstalledView) return;
-    g_InstalledView = true;
+    if (g_AppListMode == AppListMode_InstalledInSystem) return;
+    g_AppListMode = AppListMode_InstalledInSystem;
     g_DetailsVisible = FALSE;
     g_DetailsExpanded = FALSE;
     ShowWindow(g_DetailsHandle, SW_HIDE);
@@ -1315,7 +1316,8 @@ static VOID WINAPI EnterInstalledView(HWND window) {
 }
 
 static VOID WINAPI EnterViaLunaBoxPlaceholder() {
-    if (g_InstalledView) LeaveInstalledView();
+    if (g_AppListMode != AppListMode_Available) LeaveInstalledView();
+    g_AppListMode = AppListMode_InstalledViaLuna;
     g_DetailsVisible = FALSE;
     g_DetailsExpanded = FALSE;
     ShowWindow(g_DetailsHandle, SW_HIDE);
@@ -1324,6 +1326,20 @@ static VOID WINAPI EnterViaLunaBoxPlaceholder() {
     ImageList_AddIcon(g_hAppImageList,
                       LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROGRAMS)));
     SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_VIA_LUNABOX_PLACEHOLDER));
+    Reposition(g_WindowHandle);
+}
+
+static VOID WINAPI EnterSelectedForInstallPlaceholder() {
+    if (g_AppListMode != AppListMode_Available) LeaveInstalledView();
+    g_AppListMode = AppListMode_SelectedForInstall;
+    g_DetailsVisible = FALSE;
+    g_DetailsExpanded = FALSE;
+    ShowWindow(g_DetailsHandle, SW_HIDE);
+    ListView_DeleteAllItems(g_ListViewHandle);
+    ImageList_RemoveAll(g_hAppImageList);
+    ImageList_AddIcon(g_hAppImageList,
+                      LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROGRAMS)));
+    SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_SELECTED));
     Reposition(g_WindowHandle);
 }
 
@@ -1488,7 +1504,7 @@ static INT WINAPI MeasureStaticHeight(HWND Control, INT Width, INT MinimumHeight
 }
 
 static VOID WINAPI UpdateDetails() {
-    if (g_InstalledView) {
+    if (g_AppListMode == AppListMode_InstalledInSystem) {
         UpdateInstalledDetails();
         return;
     }
@@ -1781,7 +1797,7 @@ static VOID WINAPI GuiAddElements(HWND WindowHandle) {
     g_AvailableRoot = AddTreeItem(g_TreeHandle, (PWSTR)l10n::Tr(STR_AVAILABLE), TVI_ROOT, 0);
     TreeView_Expand(g_TreeHandle, g_AvailableRoot, TVE_EXPAND);
 
-    AddTreeItem(g_TreeHandle, (PWSTR)l10n::Tr(STR_SELECTED), TVI_ROOT, 1);
+    g_SelectedRoot = AddTreeItem(g_TreeHandle, (PWSTR)l10n::Tr(STR_SELECTED), TVI_ROOT, 1);
     g_InstalledRoot = AddTreeItem(g_TreeHandle, (PWSTR)l10n::Tr(STR_INSTALLED), TVI_ROOT, 2);
     g_InstalledSystemNode = AddTreeItem(g_TreeHandle, (PWSTR)l10n::Tr(STR_INSTALLED_ON_SYSTEM),
                                         g_InstalledRoot, 3);
@@ -1915,7 +1931,7 @@ DWORD TbPad = (DWORD)SendMessageW(g_ToolbarHandle, TB_GETPADDING, 0, 0);
     MoveWindow(g_DetailsExpandButton, RightX + RightWidth - 40,
                DetailsTop + 8, 28, 24, TRUE);
 
-    BOOL ShowScreenshot = !g_InstalledView && DetailsVisible && g_DetailsExpanded &&
+    BOOL ShowScreenshot = g_AppListMode == AppListMode_Available && DetailsVisible && g_DetailsExpanded &&
                           ScreenshotWidth >= 160 && ScreenshotHeight >= 80;
     ShowWindow(g_DetailsScreenshot, ShowScreenshot ? SW_SHOW : SW_HIDE);
     INT ScreenshotCount = 0;
@@ -1952,14 +1968,14 @@ DWORD TbPad = (DWORD)SendMessageW(g_ToolbarHandle, TB_GETPADDING, 0, 0);
     ShowWindow(g_DetailsName, ShowControls ? SW_SHOW : SW_HIDE);
     ShowWindow(g_DetailsVersion, ShowControls ? SW_SHOW : SW_HIDE);
     ShowWindow(g_DetailsDescription, ShowControls ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_DetailsOpenButton, !g_InstalledView && DetailsVisible && g_DetailsExpanded ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_DetailsExpandButton, !g_InstalledView && DetailsVisible ? SW_SHOW : SW_HIDE);
+ShowWindow(g_DetailsOpenButton, g_AppListMode == AppListMode_Available && DetailsVisible && g_DetailsExpanded ? SW_SHOW : SW_HIDE);
+ShowWindow(g_DetailsExpandButton, g_AppListMode == AppListMode_Available && DetailsVisible ? SW_SHOW : SW_HIDE);
 
     if (DetailsVisible) {
-        if (!g_InstalledView)
+        if (g_AppListMode == AppListMode_Available)
             SetWindowPos(g_DetailsExpandButton, HWND_TOP, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-        if (g_DetailsExpanded && !g_InstalledView) {
+        if (g_DetailsExpanded && g_AppListMode == AppListMode_Available) {
             SetWindowPos(g_DetailsOpenButton, HWND_TOP,
                          RightX + RightWidth - 40 - 180 - 8,
                          DetailsTop + 8,
@@ -1978,7 +1994,7 @@ DWORD TbPad = (DWORD)SendMessageW(g_ToolbarHandle, TB_GETPADDING, 0, 0);
     INT EditY = ((INT)ToolbarHeight - (INT)EditHeight) / 2;
     if (EditY < 0) EditY = 0;
 
-    ShowWindow(g_EditCtl, g_InstalledView ? SW_HIDE : SW_SHOW);
+    ShowWindow(g_EditCtl, g_AppListMode == AppListMode_Available ? SW_SHOW : SW_HIDE);
     MoveWindow(g_EditCtl, EditX, 2, EditWidth, EditHeight, TRUE);
 }
 
@@ -2051,7 +2067,7 @@ VOID WINAPI UpdateUILanguage() {
 
     if (g_ListViewHandle) {
         const wchar_t* columnNames[] = {l10n::Tr(STR_COL_NAME), l10n::Tr(STR_COL_VERSION),
-                                        g_InstalledView ? l10n::Tr(STR_COL_PUBLISHER)
+                                        g_AppListMode == AppListMode_InstalledInSystem ? l10n::Tr(STR_COL_PUBLISHER)
                                                         : l10n::Tr(STR_COL_DESCRIPTION)};
         for (INT column = 0; column < 3; ++column) {
             LVCOLUMNW columnInfo;
@@ -2098,7 +2114,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             std::unique_ptr<std::vector<InstalledApp>> apps(reinterpret_cast<std::vector<InstalledApp>*>(lParam));
             InterlockedExchange(&g_InstalledLoadInProgress, 0);
             g_InstalledApps = std::move(*apps);
-            if (!g_InstalledView) break;
+            if (g_AppListMode != AppListMode_InstalledInSystem) break;
             ListView_DeleteAllItems(g_ListViewHandle);
             ImageList_RemoveAll(g_hAppImageList);
             ImageList_AddIcon(g_hAppImageList,
@@ -2120,7 +2136,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
         case WM_INSTALLED_ICON_LOADED: {
             std::unique_ptr<InstalledIconMessage> message(reinterpret_cast<InstalledIconMessage*>(lParam));
-            if (g_InstalledView && message->index >= 0 &&
+            if (g_AppListMode == AppListMode_InstalledInSystem && message->index >= 0 &&
                 message->index < (INT)g_InstalledApps.size()) {
                 INT imageIndex = ImageList_Add(g_hAppImageList, message->bitmap, NULL);
                 if (imageIndex >= 0) {
@@ -2151,7 +2167,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
         case WM_APPS_LOADED: {
             std::unique_ptr<AppsLoadedMessage> result(reinterpret_cast<AppsLoadedMessage*>(lParam));
-            if (g_InstalledView) {
+            if (g_AppListMode != AppListMode_Available) {
                 if (wParam == 0) InterlockedExchange(&g_LoadInProgress, 0);
                 break;
             }
@@ -2264,13 +2280,13 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         case WM_COMMAND: {
             switch (LOWORD(wParam)) {
                 case BUTTON_INSTALL: {
-                    if (!g_InstalledView)
+                    if (g_AppListMode == AppListMode_Available)
                         SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_INSTALL_REQUESTED));
                     break;
                 }
 
                 case BUTTON_REFRESH: {
-                    if (g_InstalledView) {
+                    if (g_AppListMode == AppListMode_InstalledInSystem) {
                         StartInstalledAppsLoad(Hwnd);
                         break;
                     }
@@ -2391,8 +2407,10 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 HTREEITEM selectedItem = treeNotification->itemNew.hItem;
                 if (selectedItem == g_AvailableRoot) {
                     InterlockedExchange(&g_SelectedCategoryId, 0);
-                    if (g_InstalledView) LeaveInstalledView();
+                    if (g_AppListMode != AppListMode_Available) LeaveInstalledView();
                     StartAppsLoad(Hwnd);
+                } else if (selectedItem == g_SelectedRoot) {
+                    EnterSelectedForInstallPlaceholder();
                 } else if (selectedItem == g_InstalledRoot) {
                     TreeView_Expand(g_TreeHandle, g_InstalledRoot, TVE_EXPAND);
                     if (g_InstalledSystemNode &&
@@ -2409,7 +2427,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                                         (LONG)treeNotification->itemNew.lParam);
                     InterlockedExchange(&g_PriorityCategoryIconId,
                                         (LONG)treeNotification->itemNew.lParam);
-                    if (g_InstalledView) LeaveInstalledView();
+                    if (g_AppListMode != AppListMode_Available) LeaveInstalledView();
                     StartCategoryAppsLoad(Hwnd, (INT)treeNotification->itemNew.lParam);
                 }
             }

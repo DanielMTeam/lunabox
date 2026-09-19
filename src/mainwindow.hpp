@@ -1,8 +1,16 @@
+#pragma once
 #include "main.hpp"
 
 extern HWND WindowHandle;
 
 INT WINAPI InitGUI(HINSTANCE Instance, INT ShowCmd);
+
+enum AppListMode {
+    AppListMode_Available = 0,
+    AppListMode_SelectedForInstall = 1,
+    AppListMode_InstalledViaLuna = 2,
+    AppListMode_InstalledInSystem = 3
+};
 
 extern std::wstring g_ContentLanguage;
 extern int g_CacheMode;
@@ -24,3 +32,4 @@ HFONT WINAPI CreateUIFont(INT Height);
 #define BUTTON_UNINSTALL 113
 #define BUTTON_MODIFY 114
 #define BUTTON_OPEN_LOCATION 115
+#define BUTTON_VERSIONS 116
