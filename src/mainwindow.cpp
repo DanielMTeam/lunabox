@@ -84,6 +84,8 @@ static int g_ScreenshotIndex = 0;
 static volatile LONG g_SelectedCategoryId = 0;
 static volatile LONG g_PriorityIconAppId = 0;
 static volatile LONG g_IconLoaderRunning = 0;
+static volatile LONG g_VersionLoaderRunning = 0;
+static volatile LONG g_PriorityVersionAppId = 0;
 static volatile LONG g_PriorityCategoryIconId = 0;
 static volatile LONG g_CategoryIconLoaderRunning = 0;
 static HBITMAP g_ScreenshotBitmap = NULL;
@@ -282,6 +284,11 @@ struct AppsLoadedMessage {
     std::wstring query;
 };
 
+struct AppVersionMessage {
+    int appId;
+    std::wstring version;
+};
+
 struct CategoryRow {
     int id;
     std::wstring name;
@@ -294,6 +301,7 @@ struct CategoriesLoadedMessage {
 };
 
 static std::vector<AppRow> g_Apps;
+static std::map<int, std::wstring> g_AppVersions;
 static std::map<std::wstring, std::vector<AppRow>> g_SearchCatalogs;
 static std::vector<CategoryRow> g_Categories;
 static bool g_CategoriesLoaded = false;
@@ -947,6 +955,112 @@ static void StartIconLoader(HWND window) {
     }
 }
 
+static std::wstring ParseLatestVersion(const std::wstring& json) {
+    std::wstring bestVersion;
+    std::wstring bestPublished;
+    size_t position = 0;
+    while ((position = json.find(L"\"published\"", position)) != std::wstring::npos) {
+        size_t colon = json.find(L':', position);
+        size_t startQuote = colon == std::wstring::npos
+                                ? std::wstring::npos
+                                : json.find(L'\"', colon + 1);
+        if (startQuote == std::wstring::npos) {
+            position += 1;
+            continue;
+        }
+        size_t endQuote = json.find(L'\"', startQuote + 1);
+        if (endQuote == std::wstring::npos) {
+            position += 1;
+            continue;
+        }
+        std::wstring published = json.substr(startQuote + 1, endQuote - startQuote - 1);
+        size_t objectBegin = json.rfind(L'{', position);
+        size_t objectEnd = json.find(L'}', endQuote);
+        if (objectBegin == std::wstring::npos || objectEnd == std::wstring::npos) {
+            position = endQuote + 1;
+            continue;
+        }
+        std::wstring object = json.substr(objectBegin, objectEnd - objectBegin + 1);
+        std::wstring version = JsonString(object, L"version");
+        position = endQuote + 1;
+        if (version.empty()) continue;
+        if (bestVersion.empty() || published.compare(bestPublished) > 0) {
+            bestVersion = version;
+            bestPublished = published;
+        }
+    }
+    return bestVersion;
+}
+
+static std::wstring FetchLatestAvailableVersion(int appId) {
+    wchar_t url[192];
+    wsprintfW(url, API_URL L"/method/v2/distribution/by_app/?app_id=%d", appId);
+    std::wstring response;
+    if (!FetchText(url, response)) return L"";
+    return ParseLatestVersion(response);
+}
+
+struct VersionLoadContext {
+    HWND window;
+    std::vector<AppRow> apps;
+    std::map<int, std::wstring> known;
+};
+
+static DWORD WINAPI VersionLoaderThread(LPVOID parameter) {
+    std::unique_ptr<VersionLoadContext> context(static_cast<VersionLoadContext*>(parameter));
+    std::vector<bool> completed(context->apps.size(), false);
+    for (size_t completedCount = 0; completedCount < context->apps.size();) {
+        LONG priorityId = InterlockedExchangeAdd(&g_PriorityVersionAppId, 0);
+        size_t selected = context->apps.size();
+        if (priorityId) {
+            for (size_t index = 0; index < context->apps.size(); ++index) {
+                if (!completed[index] && context->apps[index].id == priorityId) {
+                    selected = index;
+                    break;
+                }
+            }
+        }
+        if (selected == context->apps.size()) {
+            for (size_t index = 0; index < context->apps.size(); ++index) {
+                if (!completed[index]) {
+                    selected = index;
+                    break;
+                }
+            }
+        }
+        if (selected == context->apps.size()) break;
+        const AppRow& app = context->apps[selected];
+        std::wstring version;
+        std::map<int, std::wstring>::const_iterator knownIt = context->known.find(app.id);
+        if (knownIt == context->known.end())
+            version = FetchLatestAvailableVersion(app.id);
+        if (!version.empty())
+            PostMessageW(context->window, WM_VERSION_LOADED, 0,
+                         reinterpret_cast<LPARAM>(new AppVersionMessage{app.id, version}));
+        completed[selected] = true;
+        ++completedCount;
+        if (priorityId == app.id)
+            InterlockedExchange(&g_PriorityVersionAppId, 0);
+    }
+    InterlockedExchange(&g_VersionLoaderRunning, 0);
+    return 0;
+}
+
+static void StartVersionLoader(HWND window) {
+    if (InterlockedExchange(&g_VersionLoaderRunning, 1)) return;
+    if (g_Apps.empty()) {
+        InterlockedExchange(&g_VersionLoaderRunning, 0);
+        return;
+    }
+    VersionLoadContext* context = new VersionLoadContext{window, g_Apps, g_AppVersions};
+    HANDLE thread = CreateThread(NULL, 0, VersionLoaderThread, context, 0, NULL);
+    if (thread) CloseHandle(thread);
+    else {
+        delete context;
+        InterlockedExchange(&g_VersionLoaderRunning, 0);
+    }
+}
+
 static HBITMAP LoadScaledBitmap(const std::wstring& path, UINT width, UINT height) {
     if (path.empty()) return NULL;
     Bitmap source(path.c_str());
@@ -1434,6 +1548,7 @@ static void UpdateInstalledDetails() {
     g_DetailsVisible = TRUE;
     ShowWindow(g_DetailsHandle, SW_SHOW);
     SetWindowTextW(g_DetailsExpandButton, L"^");
+    InvalidateRect(g_DetailsHandle, NULL, TRUE);
     SetInstalledToolbarState();
     Reposition(g_WindowHandle);
 }
@@ -1554,6 +1669,9 @@ static VOID WINAPI UpdateDetails() {
                                  (LPARAM)g_DetailsAppIconBitmap);
                 }
                 InterlockedExchange(&g_PriorityIconAppId, app.id);
+                InterlockedExchange(&g_PriorityVersionAppId, app.id);
+                if (g_AppVersions.find(app.id) == g_AppVersions.end())
+                    StartVersionLoader(g_WindowHandle);
                 if (g_ScreenshotRequestedAppId != app.id) {
                     g_ScreenshotRequestedAppId = app.id;
                     g_ScreenshotIndex = 0;
@@ -1577,6 +1695,7 @@ static VOID WINAPI UpdateDetails() {
     g_DetailsVisible = TRUE;
     ShowWindow(g_DetailsHandle, SW_SHOW);
     SetWindowTextW(g_DetailsExpandButton, g_DetailsExpanded ? L"v" : L"^");
+    InvalidateRect(g_DetailsHandle, NULL, TRUE);
     Reposition(g_WindowHandle);
 }
 
@@ -2179,15 +2298,21 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 if (DataSessionEnabled()) g_CategoryCatalogs[(INT)wParam] = result->apps;
             }
             g_Apps = result->apps;
+            for (size_t index = 0; index < g_Apps.size(); ++index) {
+                std::map<int, std::wstring>::const_iterator vit = g_AppVersions.find(g_Apps[index].id);
+                if (vit != g_AppVersions.end())
+                    g_Apps[index].version = vit->second;
+            }
             ListView_DeleteAllItems(g_ListViewHandle);
             ImageList_RemoveAll(g_hAppImageList);
             ImageList_AddIcon(g_hAppImageList,
                               LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROGRAMS)));
-            for (INT index = 0; index < (INT)result->apps.size(); ++index) {
-                AddListViewRow(g_ListViewHandle, index, result->apps[index], 0);
+            for (INT index = 0; index < (INT)g_Apps.size(); ++index) {
+                AddListViewRow(g_ListViewHandle, index, g_Apps[index], 0);
             }
             ApplyCachedAppIcons();
             StartIconLoader(Hwnd);
+            StartVersionLoader(Hwnd);
             InterlockedExchange(&g_LoadInProgress, 0);
             if (result->apps.empty()) {
                 SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)(result->fromCache
@@ -2227,6 +2352,47 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             StartCategoryIconLoader(Hwnd, result->categories);
             TreeView_Expand(g_TreeHandle, g_AvailableRoot, TVE_EXPAND);
             SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_CATEGORIES_LOADED));
+            break;
+        }
+
+        case WM_VERSION_LOADED: {
+            std::unique_ptr<AppVersionMessage> message(reinterpret_cast<AppVersionMessage*>(lParam));
+            if (message->version.empty() || g_AppListMode != AppListMode_Available) break;
+            g_AppVersions[message->appId] = message->version;
+            bool found = false;
+            for (size_t index = 0; index < g_Apps.size(); ++index) {
+                if (g_Apps[index].id == message->appId) {
+                    g_Apps[index].version = message->version;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) break;
+            for (INT index = 0; index < ListView_GetItemCount(g_ListViewHandle); ++index) {
+                LVITEMW item;
+                ZeroMemory(&item, sizeof(item));
+                item.mask = LVIF_PARAM;
+                item.iItem = index;
+                if (ListView_GetItem(g_ListViewHandle, &item) &&
+                    (int)item.lParam == message->appId) {
+                    ListView_SetItemText(g_ListViewHandle, index, 1,
+                                         const_cast<PWSTR>(message->version.c_str()));
+                    break;
+                }
+            }
+            INT selected = ListView_GetNextItem(g_ListViewHandle, -1, LVNI_SELECTED);
+            if (selected >= 0) {
+                LVITEMW item;
+                ZeroMemory(&item, sizeof(item));
+                item.mask = LVIF_PARAM;
+                item.iItem = selected;
+                if (ListView_GetItem(g_ListViewHandle, &item) &&
+                    (int)item.lParam == message->appId) {
+                    WCHAR Details[1024] = L"";
+                    wsprintfW(Details, l10n::Tr(STR_VERSION_LABEL), message->version.c_str());
+                    SetWindowTextW(g_DetailsVersion, Details);
+                }
+            }
             break;
         }
 
@@ -2371,6 +2537,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 case BUTTON_EXPAND_DETAILS: {
                     g_DetailsExpanded = !g_DetailsExpanded;
                     SetWindowTextW(g_DetailsExpandButton, g_DetailsExpanded ? L"v" : L"^");
+                    InvalidateRect(g_DetailsHandle, NULL, TRUE);
                     Reposition(Hwnd);
                     break;
                 }
