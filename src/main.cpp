@@ -332,6 +332,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 // ======================== Entry Point ========================
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    InitializeDpi();
     l10n::LoadStoredLanguage();
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         // Стандартный freopen безопасен и работает на любых старых CRT

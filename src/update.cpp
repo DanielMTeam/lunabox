@@ -198,7 +198,7 @@ bool show_update_ui(HINSTANCE instance, const std::wstring& targetPath) noexcept
         0, L"LunaBoxUpdate", l10n::Tr(STR_TITLE),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         CW_USEDEFAULT, CW_USEDEFAULT,
-        WINDOW_WIDTH, WINDOW_HEIGHT,
+        ScaleDpi(WINDOW_WIDTH), ScaleDpi(WINDOW_HEIGHT),
         nullptr, nullptr, instance, nullptr);
     if (!g_update_window)
         return false;
@@ -210,15 +210,15 @@ bool show_update_ui(HINSTANCE instance, const std::wstring& targetPath) noexcept
     HWND label = CreateWindowExW(
         0, L"STATIC", l10n::Tr(STR_UPDATING),
         WS_CHILD | WS_VISIBLE,
-        CONTROL_PADDING, CONTROL_PADDING,
-        CONTROL_WIDTH, LABEL_HEIGHT,
+        ScaleDpi(CONTROL_PADDING), ScaleDpi(CONTROL_PADDING),
+        ScaleDpi(CONTROL_WIDTH), ScaleDpi(LABEL_HEIGHT),
         g_update_window, nullptr, instance, nullptr);
 
     HWND progress = CreateWindowExW(
         0, PROGRESS_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-        CONTROL_PADDING, CONTROL_PADDING + LABEL_HEIGHT + 10,
-        CONTROL_WIDTH, PROGRESS_HEIGHT,
+        ScaleDpi(CONTROL_PADDING), ScaleDpi(CONTROL_PADDING) + ScaleDpi(LABEL_HEIGHT) + ScaleDpi(10),
+        ScaleDpi(CONTROL_WIDTH), ScaleDpi(PROGRESS_HEIGHT),
         g_update_window, nullptr, instance, nullptr);
 
     if (!label || !progress)

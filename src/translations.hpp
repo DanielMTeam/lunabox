@@ -587,7 +587,7 @@ inline void SetLanguage(const std::wstring& code) {
     if (code == L"ru")      g_currentLanguage = 1;
     else if (code == L"ua") g_currentLanguage = 2;
     else if (code == L"be") g_currentLanguage = 3;
-    else if (code == L"kz") g_currentLanguage = 4;
+    else if (code == L"kk") g_currentLanguage = 4;
     else                    g_currentLanguage = 0;
 }
 
@@ -613,7 +613,7 @@ inline std::wstring StoredLanguage() {
         RegCloseKey(key);
     }
     std::wstring result = language;
-    if (result != L"en" && result != L"ru" && result != L"kz" &&
+    if (result != L"en" && result != L"ru" && result != L"kk" &&
         result != L"ua" && result != L"be")
         result = L"en";
     return result;

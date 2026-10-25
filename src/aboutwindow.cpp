@@ -218,7 +218,7 @@ void ShowAbout(HWND owner) {
     g_AboutDialog = CreateWindowExW(WS_EX_DLGMODALFRAME, aboutClass,
                                     l10n::Tr(STR_ABOUT_TITLE),
                                     WS_CAPTION | WS_SYSMENU,
-                                    CW_USEDEFAULT, CW_USEDEFAULT, 470, 225,
+                                    CW_USEDEFAULT, CW_USEDEFAULT, ScaleDpi(470), ScaleDpi(225),
                                     owner, NULL, GetModuleHandleW(NULL), NULL);
     if (!g_AboutDialog) {
         EnableWindow(owner, TRUE);
@@ -239,19 +239,19 @@ void ShowAbout(HWND owner) {
     g_AboutLinkFont = linkFont;
 
     g_AboutLogo = CreateWindowExW(0, logoClass, NULL, WS_CHILD | WS_VISIBLE,
-                                  20, 28, 96, 96, g_AboutDialog, NULL,
+                                  ScaleDpi(20), ScaleDpi(28), ScaleDpi(96), ScaleDpi(96), g_AboutDialog, NULL,
                                   GetModuleHandleW(NULL), NULL);
 
     g_AboutName = CreateWindowExW(0, L"STATIC", L"LunaBox", WS_CHILD | WS_VISIBLE,
-                                  130, 20, 320, 28, g_AboutDialog, NULL,
+                                  ScaleDpi(130), ScaleDpi(20), ScaleDpi(320), ScaleDpi(28), g_AboutDialog, NULL,
                                   GetModuleHandleW(NULL), NULL);
     g_AboutVersion = CreateWindowExW(0, L"STATIC", AboutVersionText().c_str(),
                                      WS_CHILD | WS_VISIBLE,
-                                     130, 52, 320, 18, g_AboutDialog, NULL,
+                                     ScaleDpi(130), ScaleDpi(52), ScaleDpi(320), ScaleDpi(18), g_AboutDialog, NULL,
                                      GetModuleHandleW(NULL), NULL);
     g_AboutLicense = CreateWindowExW(0, L"STATIC", L"Licensed under GPLv2 - ",
                                      WS_CHILD | WS_VISIBLE,
-                                     130, 82, 320, 18, g_AboutDialog, NULL,
+                                     ScaleDpi(130), ScaleDpi(82), ScaleDpi(320), ScaleDpi(18), g_AboutDialog, NULL,
                                      GetModuleHandleW(NULL), NULL);
 
     std::wstring licensePrefix = L"Licensed under GPLv2 - ";
@@ -265,16 +265,16 @@ void ShowAbout(HWND owner) {
 
     g_AboutLink = CreateWindowExW(0, L"STATIC", L"Repo",
                                   WS_CHILD | WS_VISIBLE | SS_NOTIFY,
-                                  130 + prefixSize.cx, 82, 80, 18,
+                                  ScaleDpi(130) + prefixSize.cx, ScaleDpi(82), ScaleDpi(80), ScaleDpi(18),
                                   g_AboutDialog, (HMENU)2005,
                                   GetModuleHandleW(NULL), NULL);
     g_AboutCopyright = CreateWindowExW(0, L"STATIC", L"Copyright 2026 - ivan2282",
                                        WS_CHILD | WS_VISIBLE,
-                                       130, 106, 320, 18, g_AboutDialog, NULL,
+                                       ScaleDpi(130), ScaleDpi(106), ScaleDpi(320), ScaleDpi(18), g_AboutDialog, NULL,
                                        GetModuleHandleW(NULL), NULL);
     HWND okButton = CreateWindowExW(0, L"BUTTON", L"OK",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                    375, 155, 70, 26, g_AboutDialog, (HMENU)2004,
+                                    ScaleDpi(375), ScaleDpi(155), ScaleDpi(70), ScaleDpi(26), g_AboutDialog, (HMENU)2004,
                                     GetModuleHandleW(NULL), NULL);
 
     SendMessageW(g_AboutDialog, WM_SETFONT, (WPARAM)g_AboutFont, TRUE);

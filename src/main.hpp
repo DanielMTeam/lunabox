@@ -22,7 +22,12 @@ constexpr int PROGRESS_MARQUEE_SPEED = 30;
 #define WM_FOCUS_REQUESTED (WM_APP + 8)
 #define WM_UPDATE_DONE (WM_APP + 9)
 #define WM_VERSION_LOADED (WM_APP + 10)
-#define RUNABOX_SOUND
+#define WM_INSTALL_STATUS (WM_APP + 11)
+#define WM_INSTALL_COMPLETE (WM_APP + 12)
+// #define RUNABOX_SOUND // Easter egg disabled sadly:3
+
+void InitializeDpi() noexcept;
+int ScaleDpi(int value) noexcept;
 
 int run_update_mode(HINSTANCE instance, const std::wstring& targetPath) noexcept;
 INT WINAPI InitGUI(HINSTANCE Instance, INT ShowCmd);

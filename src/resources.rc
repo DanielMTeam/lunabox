@@ -21,6 +21,9 @@ IDI_THEMES ICON "res/Theme.ico"
 IDI_TOOLS ICON "res/Utility.ico"
 IDI_PROGRAMS ICON "res/System.ico"
 IDI_CHECKLIST ICON "res/Office.ico"
+IDI_INSTALL ICON "res/InstallAction.ico"
+IDI_INSTALLED ICON "res/Installed.ico"
+IDI_SELECTED ICON "res/SelectedForInstall.ico"
 
 
 

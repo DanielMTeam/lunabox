@@ -51,7 +51,7 @@ static void LoadContentLanguage() {
         RegCloseKey(key);
     }
     if (g_ContentLanguage != L"en" && g_ContentLanguage != L"ru" &&
-        g_ContentLanguage != L"kz" && g_ContentLanguage != L"ua" &&
+        g_ContentLanguage != L"kk" && g_ContentLanguage != L"ua" &&
         g_ContentLanguage != L"be")
         g_ContentLanguage = L"en";
     l10n::SetLanguage(g_ContentLanguage);
@@ -137,7 +137,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND window, UINT message,
             return 0;
         case WM_COMMAND:
             if (LOWORD(wParam) == 2002) {
-                static const wchar_t* languages[] = {L"en", L"ru", L"kz", L"ua", L"be"};
+                static const wchar_t* languages[] = {L"en", L"ru", L"kk", L"ua", L"be"};
                 LRESULT selected = SendMessageW(g_SettingsLanguageCombo, CB_GETCURSEL, 0, 0);
                 LRESULT previousLanguage = -1;
                 for (INT index = 0; index < 5; ++index)
@@ -196,23 +196,23 @@ static void ShowSettings(HWND owner) {
     EnableWindow(owner, FALSE);
     g_SettingsDialog = CreateWindowExW(WS_EX_DLGMODALFRAME, className, l10n::Tr(STR_SETTINGS_TITLE),
                                        WS_CAPTION | WS_SYSMENU,
-                                       CW_USEDEFAULT, CW_USEDEFAULT, 300, 205,
+                                       CW_USEDEFAULT, CW_USEDEFAULT, ScaleDpi(300), ScaleDpi(205),
                                        owner, NULL, GetModuleHandleW(NULL), NULL);
     if (!g_SettingsDialog) {
         EnableWindow(owner, TRUE);
         return;
     }
     HWND languageLabel = CreateWindowW(L"STATIC", l10n::Tr(STR_LANGUAGE), WS_CHILD | WS_VISIBLE,
-                                       20, 15, 240, 18, g_SettingsDialog, NULL,
+                                       ScaleDpi(20), ScaleDpi(15), ScaleDpi(240), ScaleDpi(18), g_SettingsDialog, NULL,
                                        GetModuleHandleW(NULL), NULL);
     g_SettingsLanguageCombo = CreateWindowW(WC_COMBOBOXW, NULL,
                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                             20, 36, 240, 120, g_SettingsDialog,
+                                             ScaleDpi(20), ScaleDpi(36), ScaleDpi(240), ScaleDpi(120), g_SettingsDialog,
                                              (HMENU)2001, GetModuleHandleW(NULL), NULL);
     const wchar_t* labels[] = {l10n::Tr(STR_LANG_EN), l10n::Tr(STR_LANG_RU),
                                l10n::Tr(STR_LANG_KZ), l10n::Tr(STR_LANG_UK),
                                l10n::Tr(STR_LANG_BE)};
-    const wchar_t* codes[] = {L"en", L"ru", L"kz", L"ua", L"be"};
+    const wchar_t* codes[] = {L"en", L"ru", L"kk", L"ua", L"be"};
     for (INT index = 0; index < 5; ++index) {
         INT item = (INT)SendMessageW(g_SettingsLanguageCombo, CB_ADDSTRING, 0,
                                      (LPARAM)labels[index]);
@@ -221,11 +221,11 @@ static void ShowSettings(HWND owner) {
             SendMessageW(g_SettingsLanguageCombo, CB_SETCURSEL, item, 0);
     }
     HWND cacheLabel = CreateWindowW(L"STATIC", l10n::Tr(STR_CACHE_MODE), WS_CHILD | WS_VISIBLE,
-                                    20, 70, 240, 18, g_SettingsDialog, NULL,
+                                    ScaleDpi(20), ScaleDpi(70), ScaleDpi(240), ScaleDpi(18), g_SettingsDialog, NULL,
                                     GetModuleHandleW(NULL), NULL);
     g_SettingsCacheCombo = CreateWindowW(WC_COMBOBOXW, NULL,
                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                         20, 91, 240, 140, g_SettingsDialog,
+                                         ScaleDpi(20), ScaleDpi(91), ScaleDpi(240), ScaleDpi(140), g_SettingsDialog,
                                          (HMENU)2003, GetModuleHandleW(NULL), NULL);
     const wchar_t* cacheLabels[] = {
         l10n::Tr(STR_CACHE_NONE),
@@ -240,7 +240,7 @@ static void ShowSettings(HWND owner) {
             SendMessageW(g_SettingsCacheCombo, CB_SETCURSEL, item, 0);
     }
     HWND apply = CreateWindowW(L"BUTTON", l10n::Tr(STR_APPLY), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                               185, 145, 75, 26, g_SettingsDialog, (HMENU)2002,
+                               ScaleDpi(185), ScaleDpi(145), ScaleDpi(75), ScaleDpi(26), g_SettingsDialog, (HMENU)2002,
                                GetModuleHandleW(NULL), NULL);
     g_SettingsFont = CreateUIFont(15);
     SendMessageW(g_SettingsDialog, WM_SETFONT, (WPARAM)g_SettingsFont, TRUE);
