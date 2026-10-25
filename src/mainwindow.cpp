@@ -5,6 +5,8 @@
 #include <mmsystem.h>
 #include <objidl.h>
 #include <windowsx.h>
+#include <uxtheme.h>
+#include <vssym32.h>
 #include <winver.h>
 #include <sddl.h>
 #include <shlobj.h>
@@ -1371,6 +1373,13 @@ static HBITMAP CreatePlaceholderBitmap(UINT width, UINT height) {
     return bitmap;
 }
 
+static void SetListViewItemCheckState(HWND ListView, INT Index, bool Checked) {
+    ListView_SetCheckState(ListView, Index, Checked);
+    RECT Bounds;
+    if (ListView_GetItemRect(ListView, Index, &Bounds, LVIR_BOUNDS))
+        InvalidateRect(ListView, &Bounds, FALSE);
+}
+
 static VOID WINAPI AddListViewRow(HWND ListView, INT Index, const AppRow& app, INT ImageIndex) {
     LVITEMW Item;
     ZeroMemory(&Item, sizeof(Item));
@@ -1511,6 +1520,7 @@ static void PopulateSelectedList() {
         }
     }
     g_SyncingChecks = false;
+    InvalidateRect(g_ListViewHandle, NULL, FALSE);
     SetSelectedToolbarState();
 }
 
@@ -2611,6 +2621,56 @@ static HWND WINAPI AddListView(HWND WindowHandle) {
                       LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROGRAMS)));
     ListView_SetImageList(ListView, g_hAppImageList, LVSIL_SMALL);
 
+    INT RowHeight = ScaleDpi(32);
+
+    INT CheckSize = ScaleDpi(16);
+    if (CheckSize > RowHeight) CheckSize = RowHeight;
+    HTHEME Theme = OpenThemeData(ListView, L"BUTTON");
+
+    HIMAGELIST StateImageList = ImageList_Create(CheckSize, RowHeight, ILC_COLOR24 | ILC_MASK, 2, 0);
+    if (StateImageList) {
+        HDC ScreenDc = GetDC(NULL);
+        HDC MemoryDc = CreateCompatibleDC(ScreenDc);
+        HBITMAP Bitmap = CreateCompatibleBitmap(ScreenDc, CheckSize * 2, RowHeight);
+        HBITMAP OldBitmap = (HBITMAP)SelectObject(MemoryDc, Bitmap);
+
+        COLORREF Background = ListView_GetBkColor(ListView);
+        if (Background == CLR_NONE) Background = GetSysColor(COLOR_WINDOW);
+        HBRUSH BackgroundBrush = CreateSolidBrush(Background);
+        RECT All = { 0, 0, CheckSize * 2, RowHeight };
+        FillRect(MemoryDc, &All, BackgroundBrush);
+        DeleteObject(BackgroundBrush);
+
+        INT CheckY = (RowHeight - CheckSize) / 2;
+        for (INT State = 0; State < 2; ++State) {
+            RECT Check = { State * CheckSize, CheckY, (State + 1) * CheckSize, CheckY + CheckSize };
+            BOOL Drawn = FALSE;
+            if (Theme) {
+                Drawn = SUCCEEDED(DrawThemeBackground(
+                    Theme, MemoryDc, BP_CHECKBOX,
+                    State ? CBS_CHECKEDNORMAL : CBS_UNCHECKEDNORMAL,
+                    &Check, NULL));
+            }
+            if (!Drawn) {
+                UINT Flags = DFCS_BUTTONCHECK;
+                if (State) Flags |= DFCS_CHECKED;
+                DrawFrameControl(MemoryDc, &Check, DFC_BUTTON, Flags);
+            }
+        }
+
+        SelectObject(MemoryDc, OldBitmap);
+        ImageList_AddMasked(StateImageList, Bitmap, Background);
+        DeleteObject(Bitmap);
+        DeleteDC(MemoryDc);
+        ReleaseDC(NULL, ScreenDc);
+
+        HIMAGELIST PreviousStateImages = (HIMAGELIST)SendMessageW(
+            ListView, LVM_SETIMAGELIST, (WPARAM)LVSIL_STATE, (LPARAM)StateImageList);
+        if (PreviousStateImages && PreviousStateImages != StateImageList)
+            ImageList_Destroy(PreviousStateImages);
+    }
+    if (Theme) CloseThemeData(Theme);
+
     LVCOLUMN Column;
 
     Column.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -2627,6 +2687,8 @@ static HWND WINAPI AddListView(HWND WindowHandle) {
     Column.cx = ScaleDpi(220);
     Column.pszText = (PWSTR)l10n::Tr(STR_COL_DESCRIPTION);
     ListView_InsertColumn(ListView, 2, &Column);
+    SetWindowPos(ListView, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    InvalidateRect(ListView, NULL, TRUE);
 
     return ListView;
 }
@@ -2817,7 +2879,7 @@ static VOID WINAPI GuiAddElements(HWND WindowHandle) {
     SendMessageW(g_DetailsVersion, WM_SETFONT, (WPARAM)UiFont, TRUE);
     SendMessageW(g_DetailsDescription, WM_SETFONT, (WPARAM)UiFont, TRUE);
     SendMessageW(g_DetailsScreenshot, WM_SETFONT, (WPARAM)UiFont, TRUE);
-        SendMessageW(g_ScreenshotNextButton, WM_SETFONT, (WPARAM)UiFont, TRUE);
+    SendMessageW(g_ScreenshotNextButton, WM_SETFONT, (WPARAM)UiFont, TRUE);
     SendMessageW(g_DetailsOpenButton, WM_SETFONT, (WPARAM)UiFont, TRUE);
     SendMessageW(g_DetailsExpandButton, WM_SETFONT, (WPARAM)UiFont, TRUE);
     SendMessageW(g_ToolbarHandle, WM_SETFONT, (WPARAM)UiFont, TRUE);
@@ -3139,6 +3201,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             }
             UpdateDetails();
             SetInstalledToolbarState();
+            Reposition(Hwnd);
             break;
         }
 
@@ -3171,6 +3234,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 }
             }
             DeleteObject(message->bitmap);
+            Reposition(Hwnd);
             break;
         }
 
@@ -3218,6 +3282,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 AddListViewRow(g_ListViewHandle, index, g_Apps[index], 0);
             }
             g_SyncingChecks = false;
+            InvalidateRect(g_ListViewHandle, NULL, FALSE);
             ApplyCachedAppIcons();
             StartIconLoader(Hwnd);
             StartVersionLoader(Hwnd);
@@ -3233,6 +3298,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                           (INT)result->apps.size());
                 SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)status);
             }
+            Reposition(Hwnd);
             break;
         }
 
@@ -3329,6 +3395,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                     SendMessageW(g_DetailsIcon, STM_SETIMAGE, IMAGE_BITMAP,
                                  (LPARAM)g_DetailsAppIconBitmap);
             }
+            Reposition(Hwnd);
             break;
         }
 
@@ -3341,6 +3408,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         case WM_SCREENSHOT_LOADED: {
             std::unique_ptr<ScreenshotLoadedMessage> result(reinterpret_cast<ScreenshotLoadedMessage*>(lParam));
             ShowScreenshot(*result);
+            Reposition(Hwnd);
             break;
         }
 
@@ -3603,8 +3671,10 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                                 std::map<int, AppRow>::const_iterator cached = g_SelectedAppMetadata.find(appId);
                                 if (cached != g_SelectedAppMetadata.end()) app = &cached->second;
                             }
-                            UpdateAppSelection(appId, ListView_GetCheckState(g_ListViewHandle,
-                                                changed->iItem) != FALSE, app);
+                            bool Checked = (changed->uNewState & LVIS_STATEIMAGEMASK) ==
+                                           INDEXTOSTATEIMAGEMASK(2);
+                            SetListViewItemCheckState(g_ListViewHandle, changed->iItem, Checked);
+                            UpdateAppSelection(appId, Checked, app);
                             if (g_AppListMode == AppListMode_SelectedForInstall)
                                 PopulateSelectedList();
                         }
@@ -3662,7 +3732,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             GetCursorPos(&CurPoint);
             ScreenToClient(Hwnd, &CurPoint);
 
-            if (CurPoint.x >= (INT)g_TreeWidth && CurPoint.x - (INT)g_TreeWidth <= ScaleDpi(4)) {
+            if (CurPoint.x >= (INT)g_TreeWidth && CurPoint.x - (INT)g_TreeWidth <= 4) {
                 g_Dragging = TRUE;
                 SetCapture(Hwnd);
             }
@@ -3781,7 +3851,6 @@ static bool AcquireSingleInstanceAndFocus() {
 }
 
 INT WINAPI InitGUI(HINSTANCE Instance, INT ShowCmd) {
-    g_TreeWidth = ScaleDpi(180);
     if (!AcquireSingleInstanceAndFocus())
         return 0;
 
@@ -3816,7 +3885,7 @@ INT WINAPI InitGUI(HINSTANCE Instance, INT ShowCmd) {
         l10n::Tr(STR_TITLE),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT,
-        ScaleDpi(780), ScaleDpi(520),
+        780, 520,
         NULL, NULL, Instance, NULL
     );
 
