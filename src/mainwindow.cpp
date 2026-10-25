@@ -64,6 +64,7 @@ HFONT WINAPI CreateUIFont(INT Height);
 void ClearLunaBoxCache();
 static VOID WINAPI BuildToolbarButtons();
 static VOID WINAPI SetInstalledToolbarState();
+static void UpdateStatusProgress();
 
 PCWSTR MainClassName = L"LunaBox";
 
@@ -82,7 +83,8 @@ HWND g_WindowHandle = NULL,
     g_DetailsExpandButton = NULL,
     g_EditCtl = NULL,
     g_SplitterHandle = NULL,
-    g_StatusHandle = NULL;
+    g_StatusHandle = NULL,
+    g_StatusProgress = NULL;
 
 static HTREEITEM g_AvailableRoot = NULL;
 static HTREEITEM g_SelectedRoot = NULL;
@@ -115,6 +117,9 @@ static volatile LONG g_IconLoaderRunning = 0;
 static volatile LONG g_VersionLoaderRunning = 0;
 static volatile LONG g_PriorityCategoryIconId = 0;
 static volatile LONG g_CategoryIconLoaderRunning = 0;
+static volatile LONG g_CategoriesLoadCount = 0;
+static volatile LONG g_CategoryAppsLoadCount = 0;
+static bool g_StatusProgressActive = false;
 static bool g_SyncingChecks = false;
 static bool g_SystemWideMode = false;
 static HBITMAP g_ScreenshotBitmap = NULL;
@@ -503,6 +508,7 @@ static std::map<int, std::vector<AppRow>> g_CategoryCatalogs;
 static std::vector<InstalledApp> g_InstalledApps;
 static std::vector<int> g_SelectedAppIds;
 static std::map<int, AppRow> g_SelectedAppMetadata;
+static std::map<int, INT> g_SelectedImageIndices;
 
 static bool IsAppSelected(int appId) {
     return std::find(g_SelectedAppIds.begin(), g_SelectedAppIds.end(), appId) !=
@@ -985,9 +991,16 @@ static DWORD WINAPI CategoriesLoadThread(LPVOID parameter) {
 }
 
 static void StartCategoriesLoad(HWND window, bool forceRefresh) {
-    HANDLE thread = CreateThread(NULL, 0, CategoriesLoadThread,
-                                 new CategoriesLoadContext{window, forceRefresh}, 0, NULL);
+    InterlockedIncrement(&g_CategoriesLoadCount);
+    UpdateStatusProgress();
+    CategoriesLoadContext* context = new CategoriesLoadContext{window, forceRefresh};
+    HANDLE thread = CreateThread(NULL, 0, CategoriesLoadThread, context, 0, NULL);
     if (thread) CloseHandle(thread);
+    else {
+        delete context;
+        InterlockedDecrement(&g_CategoriesLoadCount);
+        UpdateStatusProgress();
+    }
 }
 
 struct CategoryIconLoadContext {
@@ -1034,6 +1047,7 @@ static DWORD WINAPI CategoryIconLoaderThread(LPVOID parameter) {
             InterlockedExchange(&g_PriorityCategoryIconId, 0);
     }
     InterlockedExchange(&g_CategoryIconLoaderRunning, 0);
+    PostMessageW(context->window, WM_BACKGROUND_IDLE, 0, 0);
     return 0;
 }
 
@@ -1041,8 +1055,10 @@ static void StartCategoryIconLoader(HWND window, const std::vector<CategoryRow>&
     if (InterlockedExchange(&g_CategoryIconLoaderRunning, 1)) return;
     CategoryIconLoadContext* context = new CategoryIconLoadContext{window, categories};
     HANDLE thread = CreateThread(NULL, 0, CategoryIconLoaderThread, context, 0, NULL);
-    if (thread) CloseHandle(thread);
-    else {
+    if (thread) {
+        CloseHandle(thread);
+        UpdateStatusProgress();
+    } else {
         delete context;
         InterlockedExchange(&g_CategoryIconLoaderRunning, 0);
     }
@@ -1078,6 +1094,8 @@ static DWORD WINAPI CategoryAppsLoadThread(LPVOID parameter) {
 }
 
 static void StartCategoryAppsLoad(HWND window, int categoryId) {
+    InterlockedIncrement(&g_CategoryAppsLoadCount);
+    UpdateStatusProgress();
     SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_LOADING_CATEGORY_APPS));
     if (DataSessionEnabled()) {
         std::map<int, std::vector<AppRow>>::const_iterator cached = g_CategoryCatalogs.find(categoryId);
@@ -1087,9 +1105,14 @@ static void StartCategoryAppsLoad(HWND window, int categoryId) {
             return;
         }
     }
-    HANDLE thread = CreateThread(NULL, 0, CategoryAppsLoadThread,
-                                 new CategoryAppsLoadContext{window, categoryId}, 0, NULL);
+    CategoryAppsLoadContext* context = new CategoryAppsLoadContext{window, categoryId};
+    HANDLE thread = CreateThread(NULL, 0, CategoryAppsLoadThread, context, 0, NULL);
     if (thread) CloseHandle(thread);
+    else {
+        delete context;
+        InterlockedDecrement(&g_CategoryAppsLoadCount);
+        UpdateStatusProgress();
+    }
 }
 
 struct LoadAppsContext {
@@ -1206,6 +1229,7 @@ static DWORD WINAPI IconLoaderThread(LPVOID parameter) {
             InterlockedExchange(&g_PriorityIconAppId, 0);
     }
     InterlockedExchange(&g_IconLoaderRunning, 0);
+    PostMessageW(context->window, WM_BACKGROUND_IDLE, 0, 0);
     return 0;
 }
 
@@ -1213,8 +1237,10 @@ static void StartIconLoader(HWND window) {
     if (InterlockedExchange(&g_IconLoaderRunning, 1)) return;
     IconLoadContext* context = new IconLoadContext{window, g_Apps};
     HANDLE thread = CreateThread(NULL, 0, IconLoaderThread, context, 0, NULL);
-    if (thread) CloseHandle(thread);
-    else {
+    if (thread) {
+        CloseHandle(thread);
+        UpdateStatusProgress();
+    } else {
         delete context;
         InterlockedExchange(&g_IconLoaderRunning, 0);
     }
@@ -1237,6 +1263,7 @@ static DWORD WINAPI VersionLoaderThread(LPVOID parameter) {
                      reinterpret_cast<LPARAM>(new AppVersionMessage{app.id, app.version}));
     }
     InterlockedExchange(&g_VersionLoaderRunning, 0);
+    PostMessageW(context->window, WM_BACKGROUND_IDLE, 0, 0);
     return 0;
 }
 
@@ -1248,8 +1275,10 @@ static void StartVersionLoader(HWND window) {
     }
     VersionLoadContext* context = new VersionLoadContext{window, g_Apps, g_AppVersions};
     HANDLE thread = CreateThread(NULL, 0, VersionLoaderThread, context, 0, NULL);
-    if (thread) CloseHandle(thread);
-    else {
+    if (thread) {
+        CloseHandle(thread);
+        UpdateStatusProgress();
+    } else {
         delete context;
         InterlockedExchange(&g_VersionLoaderRunning, 0);
     }
@@ -1436,6 +1465,7 @@ static void SaveSelectedAppMetadata(const AppRow& app) {
     WriteRegistryString(key, L"Name", app.name);
     WriteRegistryString(key, L"Version", app.version);
     WriteRegistryString(key, L"Description", app.description);
+    WriteRegistryString(key, L"IconUrl", app.iconUrl);
     RegCloseKey(key);
 }
 
@@ -1465,8 +1495,10 @@ static void LoadSelectedAppIds() {
                         app.name = ReadRegString(metadata, L"Name");
                         app.version = ReadRegString(metadata, L"Version");
                         app.description = ReadRegString(metadata, L"Description");
+                        app.iconUrl = ReadRegString(metadata, L"IconUrl");
                         RegCloseKey(metadata);
                     }
+                    app.iconPath = IconPath(appId);
                     if (app.name.empty()) {
                         WCHAR fallback[32];
                         wsprintfW(fallback, L"App %d", appId);
@@ -1498,25 +1530,41 @@ static void UpdateAppSelection(int appId, bool selected, const AppRow* app) {
     SetSelectedToolbarState();
 }
 
+static INT SelectedAppImageIndex(int appId, const AppRow* app) {
+    std::map<int, INT>::const_iterator cached = g_SelectedImageIndices.find(appId);
+    if (cached != g_SelectedImageIndices.end()) return cached->second;
+    INT imageIndex = 0;
+    std::wstring iconPath = (app && !app->iconPath.empty()) ? app->iconPath : IconPath(appId);
+    HBITMAP icon = LoadScaledBitmap(iconPath, ScaleDpi(32), ScaleDpi(32));
+    if (icon) {
+        INT added = ImageList_Add(g_hAppImageList, icon, NULL);
+        DeleteObject(icon);
+        if (added >= 0) imageIndex = added;
+    }
+    g_SelectedImageIndices[appId] = imageIndex;
+    return imageIndex;
+}
+
 static void PopulateSelectedList() {
-    if (!g_ListViewHandle || g_AppListMode != AppListMode_SelectedForInstall) return;
+    if (!g_ListViewHandle || !g_hAppImageList ||
+        g_AppListMode != AppListMode_SelectedForInstall) return;
     g_SyncingChecks = true;
     ListView_DeleteAllItems(g_ListViewHandle);
-    ImageList_RemoveAll(g_hAppImageList);
-    ImageList_AddIcon(g_hAppImageList,
-                      LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROGRAMS)));
     for (INT index = 0; index < (INT)g_SelectedAppIds.size(); ++index) {
         int appId = g_SelectedAppIds[index];
         std::map<int, AppRow>::const_iterator app = g_SelectedAppMetadata.find(appId);
         if (app != g_SelectedAppMetadata.end()) {
-            AddListViewRow(g_ListViewHandle, index, app->second, 0);
+            AddListViewRow(g_ListViewHandle, index, app->second,
+                           SelectedAppImageIndex(appId, &app->second));
         } else {
             AppRow fallback = {};
             fallback.id = appId;
+            fallback.iconPath = IconPath(appId);
             WCHAR name[32];
             wsprintfW(name, L"App %d", appId);
             fallback.name = name;
-            AddListViewRow(g_ListViewHandle, index, fallback, 0);
+            AddListViewRow(g_ListViewHandle, index, fallback,
+                           SelectedAppImageIndex(appId, &fallback));
         }
     }
     g_SyncingChecks = false;
@@ -1686,10 +1734,15 @@ static DWORD WINAPI InstalledAppsLoadThread(LPVOID parameter) {
 static void StartInstalledAppsLoad(HWND window, bool lunaStore = false) {
     if (InterlockedExchange(&g_InstalledLoadInProgress, 1)) return;
     SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_LOADING_REGISTERED));
-    HANDLE thread = CreateThread(NULL, 0, InstalledAppsLoadThread,
-                                 new InstalledLoadContext{window, lunaStore}, 0, NULL);
-    if (thread) CloseHandle(thread);
-    else InterlockedExchange(&g_InstalledLoadInProgress, 0);
+    InstalledLoadContext* context = new InstalledLoadContext{window, lunaStore};
+    HANDLE thread = CreateThread(NULL, 0, InstalledAppsLoadThread, context, 0, NULL);
+    if (thread) {
+        CloseHandle(thread);
+        UpdateStatusProgress();
+    } else {
+        delete context;
+        InterlockedExchange(&g_InstalledLoadInProgress, 0);
+    }
 }
 
 static VOID WINAPI AddInstalledRow(HWND ListView, INT Index, const InstalledApp& app, INT ImageIndex) {
@@ -1752,6 +1805,7 @@ static DWORD WINAPI InstalledIconLoaderThread(LPVOID parameter) {
                      reinterpret_cast<LPARAM>(new InstalledIconMessage{index, bitmap}));
     }
     InterlockedExchange(&g_InstalledIconLoaderRunning, 0);
+    PostMessageW(context->window, WM_BACKGROUND_IDLE, 0, 0);
     return 0;
 }
 
@@ -1761,10 +1815,15 @@ static void StartInstalledIconLoader(HWND window) {
         InterlockedExchange(&g_InstalledIconLoaderRunning, 0);
         return;
     }
-    HANDLE thread = CreateThread(NULL, 0, InstalledIconLoaderThread,
-                                 new InstalledIconLoadContext{window, g_InstalledApps}, 0, NULL);
-    if (thread) CloseHandle(thread);
-    else InterlockedExchange(&g_InstalledIconLoaderRunning, 0);
+    InstalledIconLoadContext* context = new InstalledIconLoadContext{window, g_InstalledApps};
+    HANDLE thread = CreateThread(NULL, 0, InstalledIconLoaderThread, context, 0, NULL);
+    if (thread) {
+        CloseHandle(thread);
+        UpdateStatusProgress();
+    } else {
+        delete context;
+        InterlockedExchange(&g_InstalledIconLoaderRunning, 0);
+    }
 }
 
 static const InstalledApp* SelectedInstalledApp() {
@@ -1889,6 +1948,7 @@ static VOID WINAPI EnterSelectedForInstallPlaceholder() {
     ImageList_RemoveAll(g_hAppImageList);
     ImageList_AddIcon(g_hAppImageList,
                       LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROGRAMS)));
+    g_SelectedImageIndices.clear();
     PopulateSelectedList();
     SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_SELECTED));
     Reposition(g_WindowHandle);
@@ -2345,8 +2405,10 @@ static void StartLunaUpdate(HWND window) {
     LunaUpdateContext* context = new LunaUpdateContext{window, *app};
     SetInstalledToolbarState();
     HANDLE thread = CreateThread(NULL, 0, LunaUpdateThread, context, 0, NULL);
-    if (thread) CloseHandle(thread);
-    else {
+    if (thread) {
+        CloseHandle(thread);
+        UpdateStatusProgress();
+    } else {
         delete context;
         InterlockedExchange(&g_InstallInProgress, 0);
         SetInstalledToolbarState();
@@ -2384,8 +2446,10 @@ static void StartSelectedAppsInstall(HWND window) {
     context->systemWide = g_SystemWideMode;
     SetSelectedToolbarState();
     HANDLE thread = CreateThread(NULL, 0, InstallSelectedAppsThread, context, 0, NULL);
-    if (thread) CloseHandle(thread);
-    else {
+    if (thread) {
+        CloseHandle(thread);
+        UpdateStatusProgress();
+    } else {
         delete context;
         InterlockedExchange(&g_InstallInProgress, 0);
     }
@@ -2453,11 +2517,14 @@ static VOID WINAPI StartAppsLoad(HWND WindowHandle, bool forceRefresh = false) {
     SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_LOADING_APPS));
     LoadAppsContext* context = new LoadAppsContext{WindowHandle, key, forceRefresh};
     HANDLE thread = CreateThread(NULL, 0, LoadAppsThread, context, 0, NULL);
-    if (thread) CloseHandle(thread);
-    else {
+    if (thread) {
+        CloseHandle(thread);
+        UpdateStatusProgress();
+    } else {
         delete context;
         InterlockedExchange(&g_LoadInProgress, 0);
         SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_UNABLE_START_REQUEST));
+        UpdateStatusProgress();
     }
 }
 
@@ -2812,7 +2879,7 @@ static HWND WINAPI AddStatusBar(HWND WindowHandle) {
         0,
         STATUSCLASSNAMEW,
         NULL,
-        WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
+        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | SBARS_SIZEGRIP,
         0, 0, 0, 0,
         WindowHandle,
         (HMENU)105,
@@ -2822,21 +2889,75 @@ static HWND WINAPI AddStatusBar(HWND WindowHandle) {
 
     if (!StatusHandle) return NULL;
 
-    INT StatusWidths[3] = { 
-        ScaleDpi(300), ScaleDpi(200), 1
+    INT StatusWidths[3] = {
+        ScaleDpi(300), ScaleDpi(480), -1
     };
 
     SendMessageW(StatusHandle, SB_SETPARTS, 3, (LPARAM)StatusWidths);
     SendMessageW(StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_APPS_COUNT));
     SendMessageW(StatusHandle, SB_SETTEXTW, 1, (LPARAM)l10n::Tr(STR_APPS_SELECTED));
 
+    g_StatusProgress = CreateWindowExW(
+        0,
+        PROGRESS_CLASSW,
+        NULL,
+        WS_CHILD | PBS_MARQUEE,
+        0, 0, 0, 0,
+        StatusHandle,
+        (HMENU)106,
+        GetModuleHandleW(NULL),
+        NULL
+    );
+
     return StatusHandle;
+}
+
+static bool StatusBarBusy() {
+    return InterlockedExchangeAdd(&g_LoadInProgress, 0) ||
+           InterlockedExchangeAdd(&g_InstalledLoadInProgress, 0) ||
+           InterlockedExchangeAdd(&g_InstallInProgress, 0) ||
+           InterlockedExchangeAdd(&g_CategoriesLoadCount, 0) > 0 ||
+           InterlockedExchangeAdd(&g_CategoryAppsLoadCount, 0) > 0 ||
+           InterlockedExchangeAdd(&g_IconLoaderRunning, 0) ||
+           InterlockedExchangeAdd(&g_InstalledIconLoaderRunning, 0) ||
+           InterlockedExchangeAdd(&g_VersionLoaderRunning, 0) ||
+           InterlockedExchangeAdd(&g_CategoryIconLoaderRunning, 0);
+}
+
+static void UpdateStatusProgress() {
+    if (!g_StatusProgress) return;
+    bool Busy = StatusBarBusy() && g_StatusHandle && IsWindowVisible(g_StatusHandle);
+    if (Busy == g_StatusProgressActive) return;
+    g_StatusProgressActive = Busy;
+    if (Busy) {
+        ShowWindow(g_StatusProgress, SW_SHOW);
+        SendMessageW(g_StatusProgress, PBM_SETMARQUEE, TRUE, PROGRESS_MARQUEE_SPEED);
+    } else {
+        SendMessageW(g_StatusProgress, PBM_SETMARQUEE, FALSE, 0);
+        ShowWindow(g_StatusProgress, SW_HIDE);
+    }
+}
+
+static void LayoutStatusProgress() {
+    if (!g_StatusProgress || !g_StatusHandle || !IsWindowVisible(g_StatusHandle)) return;
+    RECT Part;
+    if (!SendMessageW(g_StatusHandle, SB_GETRECT, 2, (LPARAM)&Part)) return;
+    INT Pad = ScaleDpi(4);
+    INT Grip = IsZoomed(g_WindowHandle) ? 0 : GetSystemMetrics(SM_CXVSCROLL);
+    INT Left = Part.left + Pad;
+    INT Top = Part.top + Pad;
+    INT Right = Part.right - Pad - Grip;
+    INT Bottom = Part.bottom - Pad;
+    if (Right <= Left || Bottom <= Top) return;
+    SetWindowPos(g_StatusProgress, NULL, Left, Top, Right - Left, Bottom - Top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static VOID WINAPI GuiAddElements(HWND WindowHandle) {
     INITCOMMONCONTROLSEX InitComms;
     InitComms.dwSize = sizeof(InitComms);
-    InitComms.dwICC = ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES;
+    InitComms.dwICC = ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES |
+                      ICC_PROGRESS_CLASS;
     InitCommonControlsEx(&InitComms);
     
     AddMenuBar(WindowHandle);
@@ -2912,17 +3033,21 @@ static VOID WINAPI Reposition(HWND WindowHandle) {
     if (g_StatusHandle && IsWindowVisible(g_StatusHandle)) {
         SendMessageW(g_StatusHandle, WM_SIZE, 0, 0);
 
+        INT ProgressZone = ScaleDpi(200);
+        if (ProgressZone > (INT)Width / 3) ProgressZone = (INT)Width / 3;
         INT parts[3];
-        parts[0] = (INT)((LONG)Width * 60 / 100);
-        parts[1] = (INT)((LONG)Width * 30 / 100);
-        parts[2] = 1;
+        parts[2] = -1;
+        parts[1] = (INT)Width - ProgressZone;
+        parts[0] = parts[1] - ScaleDpi(150);
         if (parts[0] < ScaleDpi(160)) parts[0] = ScaleDpi(160);
+        if (parts[1] < parts[0] + ScaleDpi(60)) parts[1] = parts[0] + ScaleDpi(60);
         SendMessageW(g_StatusHandle, SB_SETPARTS, 3, (LPARAM)parts);
 
         RECT StatusRect;
         GetWindowRect(g_StatusHandle, &StatusRect);
 
         StatusHeight = StatusRect.bottom - StatusRect.top;
+        LayoutStatusProgress();
     }
 
     Height = (Height > StatusHeight) ? (Height - StatusHeight) : 0;
@@ -3182,6 +3307,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 if (g_AppListMode == AppListMode_InstalledInSystem ||
                     g_AppListMode == AppListMode_InstalledViaLuna)
                     StartInstalledAppsLoad(Hwnd, g_AppListMode == AppListMode_InstalledViaLuna);
+                UpdateStatusProgress();
                 break;
             }
             g_InstalledApps = std::move(*apps);
@@ -3202,6 +3328,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             UpdateDetails();
             SetInstalledToolbarState();
             Reposition(Hwnd);
+            UpdateStatusProgress();
             break;
         }
 
@@ -3251,17 +3378,31 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             } else {
                 SetSelectedToolbarState();
             }
+            UpdateStatusProgress();
+            break;
+        }
+
+        case WM_BACKGROUND_IDLE: {
+            UpdateStatusProgress();
             break;
         }
 
         case WM_APPS_LOADED: {
             std::unique_ptr<AppsLoadedMessage> result(reinterpret_cast<AppsLoadedMessage*>(lParam));
+            if (wParam != 0) {
+                if (InterlockedExchangeAdd(&g_CategoryAppsLoadCount, 0) > 0)
+                    InterlockedDecrement(&g_CategoryAppsLoadCount);
+            } else {
+                InterlockedExchange(&g_LoadInProgress, 0);
+            }
             if (g_AppListMode != AppListMode_Available) {
-                if (wParam == 0) InterlockedExchange(&g_LoadInProgress, 0);
+                UpdateStatusProgress();
                 break;
             }
-            if (wParam != 0 && (LONG)wParam != InterlockedExchangeAdd(&g_SelectedCategoryId, 0))
+            if (wParam != 0 && (LONG)wParam != InterlockedExchangeAdd(&g_SelectedCategoryId, 0)) {
+                UpdateStatusProgress();
                 break;
+            }
             if (wParam == 0) {
                 if (DataSessionEnabled()) g_SearchCatalogs[result->query] = result->apps;
             } else {
@@ -3286,7 +3427,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             ApplyCachedAppIcons();
             StartIconLoader(Hwnd);
             StartVersionLoader(Hwnd);
-            InterlockedExchange(&g_LoadInProgress, 0);
+            UpdateStatusProgress();
             if (result->apps.empty()) {
                 SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)(result->fromCache
                     ? l10n::Tr(STR_BACKEND_UNAVAILABLE)
@@ -3304,6 +3445,8 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
         case WM_CATEGORIES_LOADED: {
             std::unique_ptr<CategoriesLoadedMessage> result(reinterpret_cast<CategoriesLoadedMessage*>(lParam));
+            if (InterlockedExchangeAdd(&g_CategoriesLoadCount, 0) > 0)
+                InterlockedDecrement(&g_CategoriesLoadCount);
             HTREEITEM child = TreeView_GetChild(g_TreeHandle, g_AvailableRoot);
             while (child) {
                 HTREEITEM next = TreeView_GetNextSibling(g_TreeHandle, child);
@@ -3326,6 +3469,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             StartCategoryIconLoader(Hwnd, result->categories);
             TreeView_Expand(g_TreeHandle, g_AvailableRoot, TVE_EXPAND);
             SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_CATEGORIES_LOADED));
+            UpdateStatusProgress();
             break;
         }
 
@@ -3377,6 +3521,8 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             INT imageIndex = ImageList_Add(g_hAppImageList, icon, NULL);
             DeleteObject(icon);
             if (imageIndex < 0) break;
+            if (g_AppListMode == AppListMode_SelectedForInstall)
+                g_SelectedImageIndices[app->id] = imageIndex;
             for (INT index = 0; index < ListView_GetItemCount(g_ListViewHandle); ++index) {
                 LVITEMW item;
                 ZeroMemory(&item, sizeof(item));
@@ -3595,6 +3741,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 case BUTTON_STATUSBAR: {
                     ShowWindow(g_StatusHandle, IsWindowVisible(g_StatusHandle) ? SW_HIDE : SW_SHOW);
                     Reposition(Hwnd);
+                    UpdateStatusProgress();
                     break;
                 }
             }
