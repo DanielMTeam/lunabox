@@ -15,7 +15,6 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -153,7 +152,8 @@ void InitLocks() {
 }
 
 SSL_CTX* g_ctx = nullptr;
-std::once_flag g_init_once;
+// 0 = uninitialized, 1 = initializing, 2 = initialized
+volatile LONG g_init_state = 0;
 
 bool LoadCaBundle(SSL_CTX* ctx) {
     HMODULE module = GetModuleHandleW(nullptr);
@@ -205,7 +205,16 @@ void InitOnce() {
 }
 
 SSL_CTX* Context() {
-    std::call_once(g_init_once, InitOnce);
+    if (InterlockedCompareExchange(&g_init_state, 2, 2) == 2)
+        return g_ctx;
+    if (InterlockedCompareExchange(&g_init_state, 1, 0) == 0) {
+        InitOnce();
+        InterlockedExchange(&g_init_state, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_init_state, 2, 2) != 2) {
+            Sleep(1);
+        }
+    }
     return g_ctx;
 }
 
@@ -352,22 +361,17 @@ struct ByteReader {
 
     bool ReadLine(std::string& line) {
         line.clear();
-        size_t start = position;
         for (;;) {
-            for (size_t i = start; i + 1 < buffer.size(); ++i) {
+            for (size_t i = position; i + 1 < buffer.size(); ++i) {
                 if (buffer[i] == '\r' && buffer[i + 1] == '\n') {
-                    line.append(buffer.data() + start, i - start);
+                    line.assign(buffer.data() + position, i - position);
                     position = i + 2;
                     return true;
                 }
             }
-            if (start < buffer.size()) {
-                line.append(buffer.data() + start, buffer.size() - start);
-                start = buffer.size();
-            }
+            if (buffer.size() - position > 64 * 1024) return false;
             if (closed) return false;
             if (!Fill()) return false;
-            if (line.size() > 64 * 1024) return false;
         }
     }
 

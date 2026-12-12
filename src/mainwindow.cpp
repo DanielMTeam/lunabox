@@ -149,8 +149,8 @@ static std::wstring ClampDescription(const std::wstring& text, size_t max = 512)
 }
 
 static std::wstring ContentLanguageHeader() {
-    return L"Content-Language: " + g_ContentLanguage + L"\r\n"
-           L"Cookie: django_language=" + g_ContentLanguage + L"\r\n";
+    std::wstring apiLanguage = g_ContentLanguage == L"ua" ? L"uk" : g_ContentLanguage;
+    return L"Accept-Language: " + apiLanguage + L"\r\n";
 }
 
 static HWND WINAPI AddSplitter(HWND WindowHandle) {
@@ -515,13 +515,24 @@ static bool IsAppSelected(int appId) {
            g_SelectedAppIds.end();
 }
 
+static size_t SkipJsonWhitespace(const std::wstring& text, size_t position) {
+    while (position < text.size() &&
+           (text[position] == L' ' || text[position] == L'\t' ||
+            text[position] == L'\r' || text[position] == L'\n'))
+        ++position;
+    return position;
+}
+
+static size_t MatchJsonBrace(const std::wstring& json, size_t open);
+
 static std::wstring JsonString(const std::wstring& object, const wchar_t* key) {
     std::wstring marker = L"\"" + std::wstring(key) + L"\"";
     size_t keyPos = object.find(marker);
     if (keyPos == std::wstring::npos) return L"";
     size_t colon = object.find(L':', keyPos + marker.size());
-    size_t start = colon == std::wstring::npos ? std::wstring::npos : object.find(L'\"', colon + 1);
-    if (start == std::wstring::npos) return L"";
+    if (colon == std::wstring::npos) return L"";
+    size_t start = SkipJsonWhitespace(object, colon + 1);
+    if (start >= object.size() || object[start] != L'\"') return L"";
     std::wstring value;
     bool escaped = false;
     for (size_t i = start + 1; i < object.size(); ++i) {
@@ -548,8 +559,11 @@ static std::vector<std::wstring> JsonArrayStrings(const std::wstring& object, co
     std::wstring marker = L"\"" + std::wstring(key) + L"\"";
     size_t keyPos = object.find(marker);
     if (keyPos == std::wstring::npos) return values;
-    size_t open = object.find(L'[', keyPos + marker.size());
-    size_t close = open == std::wstring::npos ? std::wstring::npos : object.find(L']', open + 1);
+    size_t colon = object.find(L':', keyPos + marker.size());
+    if (colon == std::wstring::npos) return values;
+    size_t open = SkipJsonWhitespace(object, colon + 1);
+    if (open >= object.size() || object[open] != L'[') return values;
+    size_t close = MatchJsonBrace(object, open);
     if (close == std::wstring::npos) return values;
     size_t position = open + 1;
     while ((position = object.find(L'\"', position)) != std::wstring::npos && position < close) {
@@ -593,32 +607,42 @@ static size_t MatchJsonBrace(const std::wstring& json, size_t open) {
 static std::wstring JsonObject(const std::wstring& object, const wchar_t* key) {
     std::wstring marker = L"\"" + std::wstring(key) + L"\"";
     size_t keyPos = object.find(marker);
-    size_t open = keyPos == std::wstring::npos ? std::wstring::npos
-                                               : object.find(L'{', keyPos + marker.size());
-    if (open == std::wstring::npos) return L"";
+    if (keyPos == std::wstring::npos) return L"";
+    size_t colon = object.find(L':', keyPos + marker.size());
+    if (colon == std::wstring::npos) return L"";
+    size_t open = SkipJsonWhitespace(object, colon + 1);
+    if (open >= object.size() || object[open] != L'{') return L"";
     size_t close = MatchJsonBrace(object, open);
     return close == std::wstring::npos ? L"" : object.substr(open, close - open + 1);
 }
 
 static std::vector<AppRow> ParseApps(const std::wstring& json) {
     std::vector<AppRow> apps;
-    size_t position = 0;
-    while ((position = json.find(L"\"id\"", position)) != std::wstring::npos) {
-        size_t begin = json.rfind(L'{', position);
-        if (begin == std::wstring::npos) break;
-        size_t end = MatchJsonBrace(json, begin);
-        if (end == std::wstring::npos) break;
-        std::wstring object = json.substr(begin, end - begin + 1);
-        AppRow app;
-        app.id = JsonInteger(object, L"id");
-        app.name = JsonString(object, L"title");
-        app.version = JsonString(object, L"version");
-        app.description = JsonString(object, L"description");
-        app.manifest = JsonObject(object, L"lunabox_manifest");
-        app.screenshotUrls = JsonArrayStrings(object, L"screenshot_urls");
-        app.iconUrl = JsonString(object, L"icon_url");
-        if (app.id && !app.name.empty()) apps.push_back(app);
-        position = end + 1;
+    size_t searchPos = 0;
+    while ((searchPos = json.find(L"\"results\"", searchPos)) != std::wstring::npos) {
+        size_t arrayOpen = json.find(L'[', searchPos + 9);
+        if (arrayOpen == std::wstring::npos) break;
+        size_t arrayClose = MatchJsonBrace(json, arrayOpen);
+        if (arrayClose == std::wstring::npos) break;
+        size_t position = arrayOpen + 1;
+        while (position < arrayClose) {
+            size_t begin = json.find(L'{', position);
+            if (begin == std::wstring::npos || begin >= arrayClose) break;
+            size_t end = MatchJsonBrace(json, begin);
+            if (end == std::wstring::npos || end > arrayClose) break;
+            std::wstring object = json.substr(begin, end - begin + 1);
+            AppRow app;
+            app.id = JsonInteger(object, L"id");
+            app.name = JsonString(object, L"title");
+            app.version = JsonString(object, L"version");
+            app.description = JsonString(object, L"description");
+            app.manifest = JsonObject(object, L"lunabox_manifest");
+            app.screenshotUrls = JsonArrayStrings(object, L"screenshot_urls");
+            app.iconUrl = JsonString(object, L"icon_url");
+            if (app.id && !app.name.empty()) apps.push_back(app);
+            position = end + 1;
+        }
+        searchPos = arrayClose + 1;
     }
     return apps;
 }
@@ -639,7 +663,7 @@ static std::wstring GeneralAppsCachePath(const std::wstring& query) {
     size_t slash = appsPath.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return L"";
     wchar_t filename[64];
-    wsprintfW(filename, L"apps_%08lx.json", hash);
+    wsprintfW(filename, L"apps_v3_%08lx.json", hash);
     return appsPath.substr(0, slash + 1) + filename;
 }
 
@@ -648,7 +672,7 @@ static std::wstring CategoryAppsCachePath(int categoryId) {
     size_t slash = appsPath.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return L"";
     wchar_t filename[64];
-    wsprintfW(filename, L"category_apps_%d.json", categoryId);
+    wsprintfW(filename, L"category_apps_v3_%d.json", categoryId);
     return appsPath.substr(0, slash + 1) + filename;
 }
 
@@ -700,7 +724,7 @@ static bool WriteFileText(const std::wstring& path, const std::wstring& text) {
 static std::wstring CategoriesCachePath() {
     std::wstring appsPath = CachePath();
     size_t slash = appsPath.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? L"" : appsPath.substr(0, slash + 1) + L"categories.json";
+    return slash == std::wstring::npos ? L"" : appsPath.substr(0, slash + 1) + L"categories_v3.json";
 }
 
 static std::wstring CategoryIconPath(int categoryId) {
@@ -892,7 +916,7 @@ static void ClearCatalogCache() {
     size_t slash = appsPath.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return;
     std::wstring directory = appsPath.substr(0, slash + 1);
-    const wchar_t* patterns[] = {L"apps_*.json", L"category_apps_*.json", L"categories.json"};
+    const wchar_t* patterns[] = {L"apps_*.json", L"category_apps_*.json", L"categories.json", L"categories_v3.json"};
     for (const wchar_t* pattern : patterns) {
         WIN32_FIND_DATAW data;
         HANDLE find = FindFirstFileW((directory + pattern).c_str(), &data);
@@ -932,22 +956,55 @@ static bool DownloadAsset(const std::wstring& sourceUrl, const std::wstring& pat
     return lunacompanion::HttpsDownload(url, path, L"");
 }
 
+static bool PageHasNext(const std::wstring& page) {
+    size_t key = page.find(L"\"next\"");
+    if (key == std::wstring::npos) return false;
+    size_t colon = page.find(L':', key);
+    if (colon == std::wstring::npos) return false;
+    size_t position = SkipJsonWhitespace(page, colon + 1);
+    return position < page.size() && page[position] != L'n';
+}
+
+static bool FetchAllPages(const std::wstring& baseUrl, std::wstring& response) {
+    const int pageSize = 100;
+    const wchar_t separator = baseUrl.find(L'?') == std::wstring::npos ? L'?' : L'&';
+    response.clear();
+    bool fetchedAny = false;
+    for (int offset = 0;; offset += pageSize) {
+        std::wstring url = baseUrl + separator + L"limit=" + std::to_wstring(pageSize) +
+                           L"&offset=" + std::to_wstring(offset);
+        std::wstring page;
+        if (!FetchText(url, page) || page.empty()) break;
+        response += page;
+        fetchedAny = true;
+        if (!PageHasNext(page)) break;
+    }
+    return fetchedAny;
+}
+
 static std::vector<CategoryRow> ParseCategories(const std::wstring& json) {
     std::vector<CategoryRow> categories;
-    size_t position = json.find(L"\"results\"");
-    if (position == std::wstring::npos) return categories;
-    while ((position = json.find(L"\"id\"", position)) != std::wstring::npos) {
-        size_t begin = json.rfind(L'{', position);
-        if (begin == std::wstring::npos) break;
-        size_t end = MatchJsonBrace(json, begin);
-        if (end == std::wstring::npos) break;
-        std::wstring object = json.substr(begin, end - begin + 1);
-        CategoryRow category;
-        category.id = JsonInteger(object, L"id");
-        category.name = JsonString(object, L"name");
-        category.iconUrl = JsonString(object, L"icon_url");
-        if (category.id && !category.name.empty()) categories.push_back(category);
-        position = end + 1;
+    size_t searchPos = 0;
+    while ((searchPos = json.find(L"\"results\"", searchPos)) != std::wstring::npos) {
+        size_t arrayOpen = json.find(L'[', searchPos + 9);
+        if (arrayOpen == std::wstring::npos) break;
+        size_t arrayClose = MatchJsonBrace(json, arrayOpen);
+        if (arrayClose == std::wstring::npos) break;
+        size_t position = arrayOpen + 1;
+        while (position < arrayClose) {
+            size_t begin = json.find(L'{', position);
+            if (begin == std::wstring::npos || begin >= arrayClose) break;
+            size_t end = MatchJsonBrace(json, begin);
+            if (end == std::wstring::npos || end > arrayClose) break;
+            std::wstring object = json.substr(begin, end - begin + 1);
+            CategoryRow category;
+            category.id = JsonInteger(object, L"id");
+            category.name = JsonString(object, L"name");
+            category.iconUrl = JsonString(object, L"icon_url");
+            if (category.id && !category.name.empty()) categories.push_back(category);
+            position = end + 1;
+        }
+        searchPos = arrayClose + 1;
     }
     return categories;
 }
@@ -967,7 +1024,7 @@ static DWORD WINAPI CategoriesLoadThread(LPVOID parameter) {
         if (DataDiskEnabled() && !context->forceRefresh &&
             CacheFileValid(cachePath, DataTtlSeconds()) && ReadFileText(cachePath, response)) {
             fromDisk = true;
-        } else if (FetchText(std::wstring(API_URL) + L"/method/v2/category/?limit=100", response) &&
+        } else if (FetchAllPages(std::wstring(API_URL) + L"/v3/categories/", response) &&
                    !response.empty()) {
             if (!fromDisk && DataDiskEnabled()) WriteFileText(cachePath, response);
         } else if (DataDiskEnabled()) {
@@ -1069,18 +1126,22 @@ struct CategoryAppsLoadContext {
     int categoryId;
 };
 
+static bool FetchAllCategoryPages(int categoryId, std::wstring& response) {
+    std::wstring baseUrl = std::wstring(API_URL) + L"/v3/categories/" +
+                           std::to_wstring(categoryId) + L"/apps/";
+    return FetchAllPages(baseUrl, response);
+}
+
 static DWORD WINAPI CategoryAppsLoadThread(LPVOID parameter) {
     std::unique_ptr<CategoryAppsLoadContext> context(static_cast<CategoryAppsLoadContext*>(parameter));
     std::vector<AppRow> apps;
-    wchar_t url[256];
-    wsprintfW(url, API_URL L"/method/category/getAppList/?id=%d", context->categoryId);
     std::wstring response;
     bool fromCache = false;
     std::wstring cachePath = DataDiskEnabled() ? CategoryAppsCachePath(context->categoryId) : L"";
     if (DataDiskEnabled() && CacheFileValid(cachePath, DataTtlSeconds()) &&
         ReadFileText(cachePath, response) && !response.empty()) {
         fromCache = true;
-    } else if (FetchText(url, response) && !response.empty()) {
+    } else if (FetchAllCategoryPages(context->categoryId, response) && !response.empty()) {
         if (DataDiskEnabled()) WriteFileText(cachePath, response);
     } else if (DataDiskEnabled()) {
         fromCache = ReadFileText(cachePath, response) && !response.empty();
@@ -1121,48 +1182,31 @@ struct LoadAppsContext {
     bool forceRefresh;
 };
 
-static bool SearchPageHasNext(const std::wstring& page) {
-    size_t key = page.find(L"\"next\"");
-    if (key == std::wstring::npos) return false;
-    size_t colon = page.find(L':', key);
-    if (colon == std::wstring::npos) return false;
-    size_t position = colon + 1;
-    while (position < page.size() && (page[position] == L' ' || page[position] == L'\t' ||
-                                      page[position] == L'\r' || page[position] == L'\n'))
-        ++position;
-    return position < page.size() && page[position] != L'n';
-}
-
 static bool FetchAllSearchPages(const std::wstring& escapedQuery, std::wstring& response) {
-    const int pageSize = 100;
-    response.clear();
-    bool fetchedAny = false;
-    for (int offset = 0;; offset += pageSize) {
-        std::wstring url = std::wstring(API_URL) + L"/method/v2/marketplace/search/?query=" +
-                           escapedQuery + L"&limit=" + std::to_wstring(pageSize) +
-                           L"&offset=" + std::to_wstring(offset);
-        std::wstring page;
-        if (!FetchText(url, page) || page.empty()) break;
-        response += page;
-        fetchedAny = true;
-        if (!SearchPageHasNext(page)) break;
+    std::wstring baseUrl = std::wstring(API_URL) + L"/v3/apps/";
+    if (!escapedQuery.empty() && escapedQuery != L"*" && escapedQuery != L"%2A" &&
+        escapedQuery != L"%2a") {
+        baseUrl += L"?q=" + escapedQuery;
     }
-    return fetchedAny;
+    return FetchAllPages(baseUrl, response);
 }
 
 static DWORD WINAPI LoadAppsThread(LPVOID parameter) {
     std::unique_ptr<LoadAppsContext> context(static_cast<LoadAppsContext*>(parameter));
-    wchar_t escaped[1024] = L"";
-    DWORD escapedSize = ARRAYSIZE(escaped);
-    if (FAILED(UrlEscapeW(context->query.c_str(), escaped, &escapedSize, 0)))
-        escaped[0] = L'\0';
+    std::wstring escapedQuery;
+    if (!context->query.empty() && context->query != L"*") {
+        wchar_t escaped[1024] = L"";
+        DWORD escapedSize = ARRAYSIZE(escaped);
+        if (SUCCEEDED(UrlEscapeW(context->query.c_str(), escaped, &escapedSize, 0)))
+            escapedQuery = escaped;
+    }
     std::wstring response;
     bool fromCache = false;
     std::wstring cachePath = DataDiskEnabled() ? GeneralAppsCachePath(context->query) : L"";
     if (DataDiskEnabled() && !context->forceRefresh &&
         CacheFileValid(cachePath, DataTtlSeconds()) && ReadFileText(cachePath, response)) {
         fromCache = true;
-    } else if (FetchAllSearchPages(escaped, response)) {
+    } else if (FetchAllSearchPages(escapedQuery, response)) {
         if (DataDiskEnabled()) WriteFileText(cachePath, response);
     } else if (DataDiskEnabled() && !context->forceRefresh) {
         fromCache = ReadFileText(cachePath, response);
@@ -2296,17 +2340,38 @@ static int CompareVersions(const std::wstring& left, const std::wstring& right) 
     return 0;
 }
 
+static std::wstring FirstDownloadableDistribution(const std::wstring& json) {
+    size_t resultsPos = json.find(L"\"results\"");
+    if (resultsPos == std::wstring::npos) return L"";
+    size_t arrayOpen = json.find(L'[', resultsPos + 9);
+    if (arrayOpen == std::wstring::npos) return L"";
+    size_t arrayClose = MatchJsonBrace(json, arrayOpen);
+    if (arrayClose == std::wstring::npos) return L"";
+    size_t position = arrayOpen + 1;
+    while (position < arrayClose) {
+        size_t begin = json.find(L'{', position);
+        if (begin == std::wstring::npos || begin >= arrayClose) break;
+        size_t end = MatchJsonBrace(json, begin);
+        if (end == std::wstring::npos || end > arrayClose) break;
+        std::wstring item = json.substr(begin, end - begin + 1);
+        if (!JsonString(item, L"download_url").empty()) return item;
+        position = end + 1;
+    }
+    return L"";
+}
+
 static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, HWND window,
                           const std::wstring& installedVersion = L"", bool* alreadyCurrent = NULL) {
     if (alreadyCurrent) *alreadyCurrent = false;
     WCHAR url[256];
-    wsprintfW(url, API_URL L"/method/v2/distribution/by_app/?app_id=%d", appId);
-    std::wstring distribution;
-    if (!FetchText(url, distribution)) return false;
-    std::wstring link = JsonString(distribution, L"link");
-    if (link.empty()) link = JsonString(distribution, L"url");
+    wsprintfW(url, API_URL L"/v3/apps/%d/distributions/", appId);
+    std::wstring response;
+    if (!FetchText(url, response)) return false;
+    std::wstring distribution = FirstDownloadableDistribution(response);
+    if (distribution.empty()) return false;
+    std::wstring link = JsonString(distribution, L"download_url");
     if (link.empty()) return false;
-    std::wstring downloadUrl = link[0] == L'/' ? std::wstring(APP_URL) + link : lunacompanion::ToHttps(link);
+    std::wstring downloadUrl = link[0] == L'/' ? std::wstring(API_URL) + link : lunacompanion::ToHttps(link);
     std::wstring manifest = JsonObject(distribution, L"lunabox_manifest");
     std::wstring type = JsonString(manifest, L"type");
     std::wstring archivePath = JsonString(manifest, L"path");
@@ -2500,10 +2565,9 @@ static void UpdateInstalledDetails() {
 
 static VOID WINAPI StartAppsLoad(HWND WindowHandle, bool forceRefresh = false) {
     if (InterlockedExchange(&g_LoadInProgress, 1)) return;
-    WCHAR query[256] = L"*";
+    WCHAR query[256] = L"";
     if (g_EditCtl) {
         GetWindowTextW(g_EditCtl, query, ARRAYSIZE(query));
-        if (!query[0]) wcscpy(query, L"*");
     }
     std::wstring key = query;
     if (DataSessionEnabled() && !forceRefresh) {
