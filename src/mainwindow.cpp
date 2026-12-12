@@ -3703,11 +3703,11 @@ static VOID WINAPI Reposition(HWND WindowHandle) {
     if (Width < MinTree + SplitterSz + MinRight) Width = MinTree + SplitterSz + MinRight;
 
     if (g_TreeWidth == 0) g_TreeWidth = ScaleDpi(220);
-    if (g_TreeWidth < MinTree) g_TreeWidth = MinTree;
-    if (g_TreeWidth > Width - MinRight) g_TreeWidth = Width - MinRight;
+    DWORD LeftWidth = g_TreeWidth;
+    if (LeftWidth < MinTree) LeftWidth = MinTree;
+    if (LeftWidth > Width - MinRight - SplitterSz) LeftWidth = Width - MinRight - SplitterSz;
 
-        DWORD LeftWidth = g_TreeWidth,
-          RightX = g_TreeWidth + SplitterSz,
+    DWORD RightX = LeftWidth + SplitterSz,
           RightWidth = Width - RightX,
           ContentHeight = (Height > ToolbarHeight) ? (Height - ToolbarHeight) : 0,
             DetailsVisible = g_DetailsVisible;
