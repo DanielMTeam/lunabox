@@ -2007,7 +2007,15 @@ static const InstalledApp* SelectedInstalledApp() {
     return &g_InstalledApps[index];
 }
 
+static void UpdateSelectedCountStatus() {
+    if (!g_StatusHandle) return;
+    WCHAR text[128];
+    wsprintfW(text, L"%s %d", l10n::Tr(STR_APPS_SELECTED), (INT)g_SelectedAppIds.size());
+    SendMessageW(g_StatusHandle, SB_SETTEXTW, 1, (LPARAM)text);
+}
+
 static VOID WINAPI SetSelectedToolbarState() {
+    UpdateSelectedCountStatus();
     if (!g_ToolbarHandle || (g_AppListMode != AppListMode_Available &&
                              g_AppListMode != AppListMode_SelectedForInstall))
         return;
@@ -3835,7 +3843,9 @@ static HWND WINAPI AddStatusBar(HWND WindowHandle) {
 
     SendMessageW(StatusHandle, SB_SETPARTS, 3, (LPARAM)StatusWidths);
     SendMessageW(StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_APPS_COUNT));
-    SendMessageW(StatusHandle, SB_SETTEXTW, 1, (LPARAM)l10n::Tr(STR_APPS_SELECTED));
+    WCHAR selectedText[128];
+    wsprintfW(selectedText, L"%s %d", l10n::Tr(STR_APPS_SELECTED), (INT)g_SelectedAppIds.size());
+    SendMessageW(StatusHandle, SB_SETTEXTW, 1, (LPARAM)selectedText);
 
     g_StatusProgress = CreateWindowExW(
         0,
@@ -4224,7 +4234,7 @@ VOID WINAPI UpdateUILanguage() {
 
     if (g_StatusHandle) {
         SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_APPS_COUNT));
-        SendMessageW(g_StatusHandle, SB_SETTEXTW, 1, (LPARAM)l10n::Tr(STR_APPS_SELECTED));
+        UpdateSelectedCountStatus();
     }
 
     UpdateDetails();
