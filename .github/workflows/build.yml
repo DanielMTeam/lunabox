@@ -1,12 +1,44 @@
-name: Build LunaBox
+name: Build and Test LunaBox
 
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
+  test:
+    name: Unit Tests & Static Checks
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build and run C++ unit tests
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror tests/unit_tests.cpp -o /tmp/lunabox_unit_tests
+          /tmp/lunabox_unit_tests
+
+      - name: Run static regression checks
+        run: |
+          if grep -rnE '/method/(v2/)?' src/*.cpp src/*.hpp; then
+            echo "::error::Legacy /method/ API endpoint detected; use LunaStore API v3 (/v3/)"
+            exit 1
+          fi
+          if grep -rnE '#include\s*<mutex>|std::call_once|std::once_flag' src/*.cpp src/*.hpp; then
+            echo "::error::std::call_once/<mutex> is unsafe with MinGW win32 thread model; use Win32 Interlocked primitives"
+            exit 1
+          fi
+
   build:
+    name: Build Windows XP+ Executable
+    needs: test
     runs-on: ubuntu-22.04
 
     steps:
@@ -28,9 +60,82 @@ jobs:
       - name: Build executable
         run: make -C src fullbuild
 
-      - name: Upload lunabox.exe
+      - name: Verify standalone PE32 binary
+        run: |
+          set -euo pipefail
+          HEADERS="$(i686-w64-mingw32-objdump -p src/lunabox.exe)"
+          echo "$HEADERS" | grep -q 'file format pei-i386'
+          echo "$HEADERS" | grep -qE 'MajorSubsystemVersion[[:space:]]+5$'
+          echo "$HEADERS" | grep -qE 'MinorSubsystemVersion[[:space:]]+1$'
+          i686-w64-mingw32-objdump -h src/lunabox.exe | grep -q '\.rsrc'
+
+          ALLOWED='^(advapi32|comctl32|gdi32|gdiplus|kernel32|msimg32|msvcrt|ole32|oleaut32|psapi|shell32|shlwapi|user32|uxtheme|version|winmm|ws2_32)\.dll$'
+          DLLS="$(echo "$HEADERS" | awk '/DLL Name:/ {print tolower($3)}' | sort -u)"
+          echo "Imported DLLs:"
+          echo "$DLLS"
+          while IFS= read -r dll; do
+            [ -z "$dll" ] && continue
+            if ! [[ "$dll" =~ $ALLOWED ]]; then
+              echo "::error::Unexpected non-system DLL dependency: $dll"
+              exit 1
+            fi
+          done <<< "$DLLS"
+
+          (cd src && sha256sum lunabox.exe > lunabox.exe.sha256)
+          cat src/lunabox.exe.sha256
+
+      - name: Write build summary
+        run: |
+          SIZE_BYTES=$(stat -c%s src/lunabox.exe)
+          SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $SIZE_BYTES / (1024 * 1024)}")
+          SHA256=$(awk '{print $1}' src/lunabox.exe.sha256)
+          {
+            echo "## LunaBox Build Summary"
+            echo ""
+            echo "| Property | Value |"
+            echo "| --- | --- |"
+            echo "| Artifact | \`lunabox-win32\` (\`lunabox.exe\`) |"
+            echo "| Size | ${SIZE_MB} MB (${SIZE_BYTES} bytes) |"
+            echo "| Architecture | PE32 (\`i386\`), Windows 5.01 (XP+) |"
+            echo "| SHA-256 | \`${SHA256}\` |"
+            echo ""
+            echo "Download the ready-to-run binary from the **Artifacts** section below."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload lunabox.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lunabox.exe
-          path: src/lunabox.exe
+          name: lunabox-win32
+          path: |
+            src/lunabox.exe
+            src/lunabox.exe.sha256
+          retention-days: 30
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: lunabox-win32
+          path: dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/lunabox.exe dist/lunabox.exe.sha256 --clobber
+          else
+            gh release create "$TAG" dist/lunabox.exe dist/lunabox.exe.sha256 \
+              --title "LunaBox $TAG" \
+              --generate-notes
+          fi
