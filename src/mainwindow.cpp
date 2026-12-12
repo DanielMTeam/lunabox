@@ -97,6 +97,8 @@ static int g_AppListMode = AppListMode_Available;
 static volatile LONG g_InstalledLoadInProgress = 0;
 static volatile LONG g_InstalledIconLoaderRunning = 0;
 static volatile LONG g_InstallInProgress = 0;
+static volatile LONG g_InstallCancelRequested = 0;
+static bool g_StatusProgressDeterminate = false;
 
 static int g_ToolbarInstallIcon = 0,
     g_ToolbarRefreshIcon = 0,
@@ -2181,10 +2183,180 @@ static bool SafeArchivePath(std::wstring& path) {
     return true;
 }
 
+struct ZipFileEntry {
+    std::wstring path;
+    unsigned long long uncompressedSize;
+};
+
+static WORD ReadLe16(const BYTE* p) {
+    return (WORD)((WORD)p[0] | ((WORD)p[1] << 8));
+}
+
+static DWORD ReadLe32(const BYTE* p) {
+    return (DWORD)p[0] | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | ((DWORD)p[3] << 24);
+}
+
+static std::wstring PathBasename(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+static bool EndsWithNoCase(const std::wstring& value, const wchar_t* suffix) {
+    size_t suffixLen = wcslen(suffix);
+    if (value.size() < suffixLen) return false;
+    return _wcsicmp(value.c_str() + value.size() - suffixLen, suffix) == 0;
+}
+
+static std::vector<ZipFileEntry> ReadZipEntries(const std::wstring& archivePath) {
+    std::vector<ZipFileEntry> entries;
+    HANDLE file = CreateFileW(archivePath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return entries;
+
+    LARGE_INTEGER fileSizeLi;
+    if (!GetFileSizeEx(file, &fileSizeLi) || fileSizeLi.QuadPart < 22) {
+        CloseHandle(file);
+        return entries;
+    }
+    unsigned long long fileSize = (unsigned long long)fileSizeLi.QuadPart;
+    DWORD tailSize = fileSize > 65557ULL ? 65557U : (DWORD)fileSize;
+    LARGE_INTEGER tailOffset;
+    tailOffset.QuadPart = (LONGLONG)(fileSize - tailSize);
+    if (!SetFilePointerEx(file, tailOffset, NULL, FILE_BEGIN)) {
+        CloseHandle(file);
+        return entries;
+    }
+
+    std::vector<BYTE> tail(tailSize);
+    DWORD bytesRead = 0;
+    if (!ReadFile(file, tail.data(), tailSize, &bytesRead, NULL) || bytesRead != tailSize) {
+        CloseHandle(file);
+        return entries;
+    }
+
+    int eocdPos = -1;
+    for (int i = (int)tailSize - 22; i >= 0; --i) {
+        if (ReadLe32(tail.data() + i) == 0x06054b50U) {
+            WORD commentLen = ReadLe16(tail.data() + i + 20);
+            if ((DWORD)(i + 22 + commentLen) == tailSize) {
+                eocdPos = i;
+                break;
+            }
+        }
+    }
+    if (eocdPos < 0) {
+        CloseHandle(file);
+        return entries;
+    }
+
+    WORD totalEntries = ReadLe16(tail.data() + eocdPos + 10);
+    DWORD cdSize = ReadLe32(tail.data() + eocdPos + 12);
+    DWORD cdOffset = ReadLe32(tail.data() + eocdPos + 16);
+    if (cdSize == 0 || cdSize > 32U * 1024U * 1024U ||
+        (unsigned long long)cdOffset + (unsigned long long)cdSize > fileSize) {
+        CloseHandle(file);
+        return entries;
+    }
+
+    LARGE_INTEGER cdPos;
+    cdPos.QuadPart = (LONGLONG)cdOffset;
+    std::vector<BYTE> cd(cdSize);
+    if (!SetFilePointerEx(file, cdPos, NULL, FILE_BEGIN) ||
+        !ReadFile(file, cd.data(), cdSize, &bytesRead, NULL) || bytesRead != cdSize) {
+        CloseHandle(file);
+        return entries;
+    }
+    CloseHandle(file);
+
+    DWORD pos = 0;
+    for (WORD idx = 0; idx < totalEntries && pos + 46 <= cdSize; ++idx) {
+        if (ReadLe32(cd.data() + pos) != 0x02014b50U) break;
+        WORD flags = ReadLe16(cd.data() + pos + 8);
+        DWORD uncompSize = ReadLe32(cd.data() + pos + 24);
+        WORD nameLen = ReadLe16(cd.data() + pos + 28);
+        WORD extraLen = ReadLe16(cd.data() + pos + 30);
+        WORD commentLen = ReadLe16(cd.data() + pos + 32);
+        if (pos + 46U + nameLen + extraLen + commentLen > cdSize) break;
+
+        if (nameLen > 0) {
+            const char* rawName = reinterpret_cast<const char*>(cd.data() + pos + 46);
+            if (rawName[nameLen - 1] != '/' && rawName[nameLen - 1] != '\\') {
+                UINT cp = (flags & 0x0800U) ? CP_UTF8 : CP_OEMCP;
+                int wlen = MultiByteToWideChar(cp, 0, rawName, nameLen, NULL, 0);
+                if (wlen > 0) {
+                    std::wstring wname(wlen, L'\0');
+                    MultiByteToWideChar(cp, 0, rawName, nameLen, &wname[0], wlen);
+                    if (SafeArchivePath(wname)) {
+                        entries.push_back(ZipFileEntry{wname, (unsigned long long)uncompSize});
+                    }
+                }
+            }
+        }
+        pos += 46U + nameLen + extraLen + commentLen;
+    }
+    return entries;
+}
+
+static std::wstring ResolveZipExecutable(const std::vector<ZipFileEntry>& entries,
+                                         const std::wstring& requestedPath) {
+    if (entries.empty()) return requestedPath;
+    for (const ZipFileEntry& e : entries) {
+        if (_wcsicmp(e.path.c_str(), requestedPath.c_str()) == 0)
+            return e.path;
+    }
+    std::wstring reqBase = PathBasename(requestedPath);
+    std::wstring bestMatch;
+    for (const ZipFileEntry& e : entries) {
+        if (_wcsicmp(PathBasename(e.path).c_str(), reqBase.c_str()) == 0) {
+            if (bestMatch.empty() || e.path.size() < bestMatch.size())
+                bestMatch = e.path;
+        }
+    }
+    if (!bestMatch.empty()) return bestMatch;
+
+    for (const ZipFileEntry& e : entries) {
+        if (EndsWithNoCase(e.path, L".exe")) {
+            if (bestMatch.empty() || e.path.size() < bestMatch.size())
+                bestMatch = e.path;
+        }
+    }
+    if (!bestMatch.empty()) return bestMatch;
+
+    for (const ZipFileEntry& e : entries) {
+        if (EndsWithNoCase(e.path, L".msi")) {
+            if (bestMatch.empty() || e.path.size() < bestMatch.size())
+                bestMatch = e.path;
+        }
+    }
+    return bestMatch.empty() ? requestedPath : bestMatch;
+}
+
+static bool FileExtractedWithSize(const std::wstring& fullPath, unsigned long long minSize) {
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExW(fullPath.c_str(), GetFileExInfoStandard, &data))
+        return false;
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        return false;
+    unsigned long long size = ((unsigned long long)data.nFileSizeHigh << 32) |
+                              (unsigned long long)data.nFileSizeLow;
+    return size >= minSize;
+}
+
+static void PostInstallStage(HWND window, int itemIndex, int itemTotal,
+                             const std::wstring& appName, const std::wstring& stage,
+                             const std::wstring& logLine, bool finished);
+
 static bool ExtractZipArchive(const std::wstring& archive, const std::wstring& destination,
-                              const std::wstring& relativePath) {
+                              const std::wstring& relativePath, std::wstring& resolvedOut,
+                              HWND window, int itemIndex, int itemTotal,
+                              const std::wstring& appName) {
     std::wstring safePath = relativePath;
     if (!SafeArchivePath(safePath) || !CreateDirectories(destination)) return false;
+
+    std::vector<ZipFileEntry> entries = ReadZipEntries(archive);
+    std::wstring targetRel = ResolveZipExecutable(entries, safePath);
+    resolvedOut = targetRel;
+
     HRESULT initialized = CoInitialize(NULL);
     bool uninitialize = SUCCEEDED(initialized);
     CLSID shellClass;
@@ -2227,11 +2399,43 @@ static bool ExtractZipArchive(const std::wstring& archive, const std::wstring& d
     if (shell) shell->Release();
     if (uninitialize) CoUninitialize();
     if (!invoked) return false;
-    std::wstring expected = destination + L"\\" + safePath;
+
+    std::wstring expected = destination + L"\\" + targetRel;
+    if (!entries.empty()) {
+        int lastDone = -1;
+        DWORD lastProgressTicks = GetTickCount();
+        for (int attempt = 0; attempt < 480; ++attempt) {
+            if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) return false;
+            int done = 0;
+            for (const ZipFileEntry& e : entries) {
+                if (FileExtractedWithSize(destination + L"\\" + e.path, e.uncompressedSize))
+                    ++done;
+            }
+            if (done != lastDone) {
+                lastDone = done;
+                lastProgressTicks = GetTickCount();
+                wchar_t stageBuf[160];
+                wsprintfW(stageBuf, L"%s (%d / %d)",
+                          l10n::Tr(STR_STAGE_EXTRACTING), done, (int)entries.size());
+                PostInstallStage(window, itemIndex, itemTotal, appName, stageBuf, L"", false);
+            }
+            if (done >= (int)entries.size()) {
+                Sleep(150);
+                return GetFileAttributesW(expected.c_str()) != INVALID_FILE_ATTRIBUTES;
+            }
+            if (GetTickCount() - lastProgressTicks >= 15000) {
+                return GetFileAttributesW(expected.c_str()) != INVALID_FILE_ATTRIBUTES;
+            }
+            Sleep(200);
+        }
+        return GetFileAttributesW(expected.c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+
     int stableChecks = 0;
-    for (int attempt = 0; attempt < 480; ++attempt) {
+    for (int attempt = 0; attempt < 120; ++attempt) {
+        if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) return false;
         if (GetFileAttributesW(expected.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            if (++stableChecks >= 4) return true;
+            if (++stableChecks >= 3) return true;
         } else {
             stableChecks = 0;
         }
@@ -2325,9 +2529,478 @@ struct InstallBatchContext {
     bool systemWide;
 };
 
-static void PostInstallStatus(HWND window, const std::wstring& text) {
-    PostMessageW(window, WM_INSTALL_STATUS, 0,
-                 reinterpret_cast<LPARAM>(new std::wstring(text)));
+struct InstallProgressUpdate {
+    int itemIndex;
+    int itemTotal;
+    std::wstring appName;
+    std::wstring stage;
+    std::wstring logLine;
+    bool downloading;
+    unsigned long long bytesDownloaded;
+    long long totalBytes;
+    double bytesPerSec;
+    DWORD stalledSeconds;
+    bool finished;
+};
+
+static std::wstring FormatByteSize(unsigned long long bytes) {
+    wchar_t buf[64];
+    if (bytes < 1024ULL) {
+        swprintf(buf, ARRAYSIZE(buf), L"%llu B", bytes);
+    } else if (bytes < 1024ULL * 1024ULL) {
+        swprintf(buf, ARRAYSIZE(buf), L"%.1f KB", (double)bytes / 1024.0);
+    } else if (bytes < 1024ULL * 1024ULL * 1024ULL) {
+        swprintf(buf, ARRAYSIZE(buf), L"%.2f MB", (double)bytes / (1024.0 * 1024.0));
+    } else {
+        swprintf(buf, ARRAYSIZE(buf), L"%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+    return buf;
+}
+
+static std::wstring FormatTransferSpeed(double bytesPerSec) {
+    if (bytesPerSec < 1.0) return L"0 B/s";
+    return FormatByteSize((unsigned long long)bytesPerSec) + L"/s";
+}
+
+static std::wstring FormatEtaSeconds(unsigned long long seconds) {
+    wchar_t buf[64];
+    unsigned long long hours = seconds / 3600ULL;
+    unsigned long long minutes = (seconds % 3600ULL) / 60ULL;
+    unsigned long long secs = seconds % 60ULL;
+    if (hours > 0)
+        swprintf(buf, ARRAYSIZE(buf), L"%llu:%02llu:%02llu", hours, minutes, secs);
+    else
+        swprintf(buf, ARRAYSIZE(buf), L"%02llu:%02llu", minutes, secs);
+    return buf;
+}
+
+static std::wstring CurrentLogTimestamp() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t buf[32];
+    swprintf(buf, ARRAYSIZE(buf), L"[%02u:%02u:%02u] ", st.wHour, st.wMinute, st.wSecond);
+    return buf;
+}
+
+static void SetProgressBarMode(HWND bar, bool determinate, int pos = 0) {
+    if (!bar) return;
+    LONG_PTR style = GetWindowLongPtrW(bar, GWL_STYLE);
+    bool isMarquee = (style & PBS_MARQUEE) != 0;
+    if (determinate) {
+        if (isMarquee) {
+            SendMessageW(bar, PBM_SETMARQUEE, FALSE, 0);
+            SetWindowLongPtrW(bar, GWL_STYLE, style & ~PBS_MARQUEE);
+            SendMessageW(bar, PBM_SETRANGE32, 0, 1000);
+        }
+        if (pos < 0) pos = 0;
+        if (pos > 1000) pos = 1000;
+        SendMessageW(bar, PBM_SETPOS, (WPARAM)pos, 0);
+    } else {
+        if (!isMarquee) {
+            SetWindowLongPtrW(bar, GWL_STYLE, style | PBS_MARQUEE);
+        }
+        SendMessageW(bar, PBM_SETMARQUEE, TRUE, PROGRESS_MARQUEE_SPEED);
+    }
+}
+
+static HWND g_InstallDialog = NULL;
+static HWND g_InstallHeaderLabel = NULL;
+static HWND g_InstallStageLabel = NULL;
+static HWND g_InstallProgressBar = NULL;
+static HWND g_InstallBytesLabel = NULL;
+static HWND g_InstallSpeedLabel = NULL;
+static HWND g_InstallLogEdit = NULL;
+static HWND g_InstallHideButton = NULL;
+static HWND g_InstallActionButton = NULL;
+static HFONT g_InstallFont = NULL;
+static HFONT g_InstallTitleFont = NULL;
+static bool g_InstallDialogFinished = false;
+
+enum {
+    IDC_INSTALL_HIDE = 3101,
+    IDC_INSTALL_ACTION = 3102
+};
+
+static void AppendInstallLogLine(const std::wstring& line) {
+    if (!g_InstallLogEdit || line.empty()) return;
+    std::wstring entry = CurrentLogTimestamp() + line + L"\r\n";
+    int length = GetWindowTextLengthW(g_InstallLogEdit);
+    SendMessageW(g_InstallLogEdit, EM_SETSEL, (WPARAM)length, (LPARAM)length);
+    SendMessageW(g_InstallLogEdit, EM_REPLACESEL, FALSE, (LPARAM)entry.c_str());
+    SendMessageW(g_InstallLogEdit, EM_SCROLLCARET, 0, 0);
+}
+
+static LRESULT CALLBACK InstallProgressWindowProc(HWND window, UINT message,
+                                                  WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            if (id == IDC_INSTALL_HIDE) {
+                ShowWindow(window, SW_HIDE);
+                return 0;
+            }
+            if (id == IDC_INSTALL_ACTION) {
+                if (g_InstallDialogFinished || !InterlockedExchangeAdd(&g_InstallInProgress, 0)) {
+                    DestroyWindow(window);
+                } else {
+                    InterlockedExchange(&g_InstallCancelRequested, 1);
+                    EnableWindow(g_InstallActionButton, FALSE);
+                    SetWindowTextW(g_InstallActionButton, l10n::Tr(STR_CANCELLING));
+                    AppendInstallLogLine(l10n::Tr(STR_CANCELLING));
+                }
+                return 0;
+            }
+            break;
+        }
+
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = (HDC)wParam;
+            SetBkMode(dc, TRANSPARENT);
+            if ((HWND)lParam == g_InstallLogEdit)
+                return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+            return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+        }
+
+        case WM_CLOSE: {
+            if (g_InstallDialogFinished || !InterlockedExchangeAdd(&g_InstallInProgress, 0))
+                DestroyWindow(window);
+            else
+                ShowWindow(window, SW_HIDE);
+            return 0;
+        }
+
+        case WM_DESTROY: {
+            if (g_InstallFont) { DeleteObject(g_InstallFont); g_InstallFont = NULL; }
+            if (g_InstallTitleFont) { DeleteObject(g_InstallTitleFont); g_InstallTitleFont = NULL; }
+            g_InstallDialog = NULL;
+            g_InstallHeaderLabel = NULL;
+            g_InstallStageLabel = NULL;
+            g_InstallProgressBar = NULL;
+            g_InstallBytesLabel = NULL;
+            g_InstallSpeedLabel = NULL;
+            g_InstallLogEdit = NULL;
+            g_InstallHideButton = NULL;
+            g_InstallActionButton = NULL;
+            g_InstallDialogFinished = false;
+            return 0;
+        }
+
+        default:
+            return DefWindowProcW(window, message, wParam, lParam);
+    }
+    return 0;
+}
+
+static void ShowInstallProgressWindow(HWND owner, bool resetLog) {
+    static bool registered = false;
+    const wchar_t* className = L"LunaBoxInstallProgress";
+    if (!registered) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = InstallProgressWindowProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = className;
+        registered = RegisterClassW(&wc) != 0;
+    }
+    if (!registered) return;
+
+    if (!g_InstallDialog) {
+        int dlgWidth = ScaleDpi(490);
+        int dlgHeight = ScaleDpi(325);
+        int x = CW_USEDEFAULT;
+        int y = CW_USEDEFAULT;
+        RECT ownerRect;
+        if (owner && GetWindowRect(owner, &ownerRect)) {
+            x = ownerRect.left + ((ownerRect.right - ownerRect.left) - dlgWidth) / 2;
+            y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - dlgHeight) / 2;
+        }
+        g_InstallDialog = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            className,
+            l10n::Tr(STR_INSTALL_PROGRESS_TITLE),
+            WS_CAPTION | WS_SYSMENU,
+            x, y, dlgWidth, dlgHeight,
+            owner, NULL, GetModuleHandleW(NULL), NULL
+        );
+        if (!g_InstallDialog) return;
+
+        g_InstallFont = CreateUIFont(15);
+        g_InstallTitleFont = CreateUIFont(17);
+        LOGFONTW lf;
+        if (g_InstallTitleFont && GetObjectW(g_InstallTitleFont, sizeof(lf), &lf)) {
+            lf.lfWeight = FW_SEMIBOLD;
+            HFONT boldFont = CreateFontIndirectW(&lf);
+            if (boldFont) {
+                DeleteObject(g_InstallTitleFont);
+                g_InstallTitleFont = boldFont;
+            }
+        }
+
+        RECT client;
+        GetClientRect(g_InstallDialog, &client);
+        int margin = ScaleDpi(14);
+        int innerW = (client.right - client.left) - margin * 2;
+        int cy = margin;
+
+        g_InstallHeaderLabel = CreateWindowExW(0, L"STATIC", L"",
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+            margin, cy, innerW, ScaleDpi(22), g_InstallDialog, NULL,
+            GetModuleHandleW(NULL), NULL);
+        cy += ScaleDpi(24);
+
+        g_InstallStageLabel = CreateWindowExW(0, L"STATIC", L"",
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+            margin, cy, innerW, ScaleDpi(20), g_InstallDialog, NULL,
+            GetModuleHandleW(NULL), NULL);
+        cy += ScaleDpi(24);
+
+        g_InstallProgressBar = CreateWindowExW(0, PROGRESS_CLASSW, NULL,
+            WS_CHILD | WS_VISIBLE | PBS_MARQUEE,
+            margin, cy, innerW, ScaleDpi(20), g_InstallDialog, NULL,
+            GetModuleHandleW(NULL), NULL);
+        SendMessageW(g_InstallProgressBar, PBM_SETMARQUEE, TRUE, PROGRESS_MARQUEE_SPEED);
+        cy += ScaleDpi(26);
+
+        g_InstallBytesLabel = CreateWindowExW(0, L"STATIC", L"",
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+            margin, cy, innerW, ScaleDpi(18), g_InstallDialog, NULL,
+            GetModuleHandleW(NULL), NULL);
+        cy += ScaleDpi(20);
+
+        g_InstallSpeedLabel = CreateWindowExW(0, L"STATIC", L"",
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+            margin, cy, innerW, ScaleDpi(18), g_InstallDialog, NULL,
+            GetModuleHandleW(NULL), NULL);
+        cy += ScaleDpi(24);
+
+        int btnW = ScaleDpi(92);
+        int btnH = ScaleDpi(26);
+        int btnY = (client.bottom - client.top) - margin - btnH;
+        int logH = btnY - cy - ScaleDpi(10);
+        if (logH < ScaleDpi(60)) logH = ScaleDpi(60);
+
+        g_InstallLogEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+            margin, cy, innerW, logH, g_InstallDialog, NULL,
+            GetModuleHandleW(NULL), NULL);
+
+        g_InstallHideButton = CreateWindowExW(0, L"BUTTON", l10n::Tr(STR_HIDE),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            client.right - margin - btnW * 2 - ScaleDpi(8), btnY, btnW, btnH,
+            g_InstallDialog, (HMENU)IDC_INSTALL_HIDE, GetModuleHandleW(NULL), NULL);
+
+        g_InstallActionButton = CreateWindowExW(0, L"BUTTON", l10n::Tr(STR_CANCEL),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            client.right - margin - btnW, btnY, btnW, btnH,
+            g_InstallDialog, (HMENU)IDC_INSTALL_ACTION, GetModuleHandleW(NULL), NULL);
+
+        SendMessageW(g_InstallHeaderLabel, WM_SETFONT, (WPARAM)g_InstallTitleFont, TRUE);
+        SendMessageW(g_InstallStageLabel, WM_SETFONT, (WPARAM)g_InstallFont, TRUE);
+        SendMessageW(g_InstallBytesLabel, WM_SETFONT, (WPARAM)g_InstallFont, TRUE);
+        SendMessageW(g_InstallSpeedLabel, WM_SETFONT, (WPARAM)g_InstallFont, TRUE);
+        SendMessageW(g_InstallLogEdit, WM_SETFONT, (WPARAM)g_InstallFont, TRUE);
+        SendMessageW(g_InstallHideButton, WM_SETFONT, (WPARAM)g_InstallFont, TRUE);
+        SendMessageW(g_InstallActionButton, WM_SETFONT, (WPARAM)g_InstallFont, TRUE);
+    }
+
+    if (resetLog) {
+        g_InstallDialogFinished = false;
+        SetWindowTextW(g_InstallDialog, l10n::Tr(STR_INSTALL_PROGRESS_TITLE));
+        SetWindowTextW(g_InstallHeaderLabel, L"");
+        SetWindowTextW(g_InstallStageLabel, L"");
+        SetWindowTextW(g_InstallBytesLabel, L"");
+        SetWindowTextW(g_InstallSpeedLabel, L"");
+        SetWindowTextW(g_InstallLogEdit, L"");
+        SetProgressBarMode(g_InstallProgressBar, false);
+        ShowWindow(g_InstallHideButton, SW_SHOW);
+        EnableWindow(g_InstallActionButton, TRUE);
+        SetWindowTextW(g_InstallActionButton, l10n::Tr(STR_CANCEL));
+    }
+
+    ShowWindow(g_InstallDialog, SW_SHOW);
+    SetForegroundWindow(g_InstallDialog);
+}
+
+static void HandleInstallProgressUpdate(const InstallProgressUpdate& u) {
+    std::wstring prefix;
+    if (u.itemTotal > 1 && u.itemIndex > 0) {
+        wchar_t p[32];
+        swprintf(p, ARRAYSIZE(p), L"[%d/%d] ", u.itemIndex, u.itemTotal);
+        prefix = p;
+    }
+    std::wstring header = prefix + u.appName;
+
+    std::wstring downloadedText;
+    std::wstring speedText;
+    std::wstring statusBarText;
+    bool hasDeterminate = false;
+    int barPos = 0;
+
+    if (u.downloading) {
+        std::wstring dlStr = FormatByteSize(u.bytesDownloaded);
+        if (u.totalBytes > 0) {
+            double pct = (double)u.bytesDownloaded * 100.0 / (double)u.totalBytes;
+            if (pct > 100.0) pct = 100.0;
+            barPos = (int)(pct * 10.0);
+            hasDeterminate = true;
+            wchar_t ratioBuf[128];
+            wsprintfW(ratioBuf, L"%s / %s (%d%%)",
+                      dlStr.c_str(), FormatByteSize((unsigned long long)u.totalBytes).c_str(),
+                      (int)pct);
+            wchar_t dlLabel[160];
+            wsprintfW(dlLabel, l10n::Tr(STR_DOWNLOADED_LABEL), ratioBuf);
+            downloadedText = dlLabel;
+        } else {
+            wchar_t dlLabel[160];
+            wsprintfW(dlLabel, l10n::Tr(STR_DOWNLOADED_LABEL), dlStr.c_str());
+            downloadedText = dlLabel;
+        }
+
+        std::wstring spdStr = FormatTransferSpeed(u.bytesPerSec);
+        wchar_t spdLabel[128];
+        wsprintfW(spdLabel, l10n::Tr(STR_SPEED_LABEL), spdStr.c_str());
+        speedText = spdLabel;
+
+        if (u.stalledSeconds >= 3) {
+            wchar_t stallBuf[128];
+            wsprintfW(stallBuf, l10n::Tr(STR_STALLED_LABEL),
+                      (unsigned long)u.stalledSeconds);
+            speedText += L"   |   ";
+            speedText += stallBuf;
+        } else if (u.totalBytes > 0 && u.bytesPerSec >= 100.0 &&
+                   u.bytesDownloaded < (unsigned long long)u.totalBytes) {
+            unsigned long long rem = (unsigned long long)u.totalBytes - u.bytesDownloaded;
+            unsigned long long etaSec = (unsigned long long)((double)rem / u.bytesPerSec);
+            wchar_t etaBuf[128];
+            wsprintfW(etaBuf, l10n::Tr(STR_ETA_LABEL),
+                      FormatEtaSeconds(etaSec).c_str());
+            speedText += L"   |   ";
+            speedText += etaBuf;
+        }
+
+        statusBarText = header + L" - " + u.stage + L" " + downloadedText + L", " + speedText;
+    } else {
+        statusBarText = header.empty() ? u.stage : (header + L" - " + u.stage);
+    }
+
+    if (g_StatusHandle) {
+        SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)statusBarText.c_str());
+    }
+    if (g_StatusProgress && g_StatusHandle && IsWindowVisible(g_StatusHandle)) {
+        if (hasDeterminate) {
+            g_StatusProgressDeterminate = true;
+            ShowWindow(g_StatusProgress, SW_SHOW);
+            SetProgressBarMode(g_StatusProgress, true, barPos);
+        } else if (g_StatusProgressDeterminate && !u.finished) {
+            g_StatusProgressDeterminate = false;
+            SetProgressBarMode(g_StatusProgress, false);
+        }
+    }
+
+    if (g_InstallDialog) {
+        if (!header.empty()) SetWindowTextW(g_InstallHeaderLabel, header.c_str());
+        if (!u.stage.empty()) SetWindowTextW(g_InstallStageLabel, u.stage.c_str());
+        SetWindowTextW(g_InstallBytesLabel, downloadedText.c_str());
+        SetWindowTextW(g_InstallSpeedLabel, speedText.c_str());
+        if (u.finished) {
+            g_InstallDialogFinished = true;
+            SetProgressBarMode(g_InstallProgressBar, true, 1000);
+            ShowWindow(g_InstallHideButton, SW_HIDE);
+            EnableWindow(g_InstallActionButton, TRUE);
+            SetWindowTextW(g_InstallActionButton, l10n::Tr(STR_UPDATE_CLOSE));
+        } else if (hasDeterminate) {
+            SetProgressBarMode(g_InstallProgressBar, true, barPos);
+        } else {
+            SetProgressBarMode(g_InstallProgressBar, false);
+        }
+        if (!u.logLine.empty()) {
+            AppendInstallLogLine(u.logLine);
+        }
+    }
+}
+
+static void PostInstallProgress(HWND window, InstallProgressUpdate* update) {
+    PostMessageW(window, WM_INSTALL_PROGRESS, 0, reinterpret_cast<LPARAM>(update));
+}
+
+static void PostInstallStage(HWND window, int itemIndex, int itemTotal,
+                             const std::wstring& appName, const std::wstring& stage,
+                             const std::wstring& logLine = L"", bool finished = false) {
+    InstallProgressUpdate* u = new InstallProgressUpdate();
+    u->itemIndex = itemIndex;
+    u->itemTotal = itemTotal;
+    u->appName = appName;
+    u->stage = stage;
+    u->logLine = logLine;
+    u->downloading = false;
+    u->bytesDownloaded = 0;
+    u->totalBytes = -1;
+    u->bytesPerSec = 0.0;
+    u->stalledSeconds = 0;
+    u->finished = finished;
+    PostInstallProgress(window, u);
+}
+
+struct InstallDownloadTracker {
+    HWND window;
+    int itemIndex;
+    int itemTotal;
+    std::wstring appName;
+    unsigned long long lastBytes;
+    unsigned long long lastSampleBytes;
+    DWORD lastDataTicks;
+    DWORD lastSampleTicks;
+    double smoothedSpeed;
+    bool loggedTotal;
+};
+
+static bool InstallDownloadCallback(const lunacompanion::DownloadProgress& progress, void* userData) {
+    if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0)
+        return false;
+    InstallDownloadTracker* tracker = static_cast<InstallDownloadTracker*>(userData);
+    DWORD now = GetTickCount();
+    if (progress.bytesDownloaded > tracker->lastBytes) {
+        tracker->lastBytes = progress.bytesDownloaded;
+        tracker->lastDataTicks = now;
+    }
+    DWORD sampleElapsed = now - tracker->lastSampleTicks;
+    if (sampleElapsed >= 400) {
+        unsigned long long deltaBytes = progress.bytesDownloaded >= tracker->lastSampleBytes
+            ? (progress.bytesDownloaded - tracker->lastSampleBytes) : 0;
+        double instantSpeed = (double)deltaBytes * 1000.0 / (double)sampleElapsed;
+        if (tracker->smoothedSpeed <= 0.0)
+            tracker->smoothedSpeed = instantSpeed;
+        else
+            tracker->smoothedSpeed = tracker->smoothedSpeed * 0.6 + instantSpeed * 0.4;
+        tracker->lastSampleBytes = progress.bytesDownloaded;
+        tracker->lastSampleTicks = now;
+    }
+    DWORD idleMs = now - tracker->lastDataTicks;
+    DWORD stalledSec = 0;
+    if (idleMs >= 2000) {
+        tracker->smoothedSpeed = 0.0;
+        stalledSec = idleMs / 1000;
+    }
+
+    InstallProgressUpdate* u = new InstallProgressUpdate();
+    u->itemIndex = tracker->itemIndex;
+    u->itemTotal = tracker->itemTotal;
+    u->appName = tracker->appName;
+    u->stage = l10n::Tr(STR_STAGE_DOWNLOADING);
+    if (!tracker->loggedTotal && progress.totalBytes > 0) {
+        tracker->loggedTotal = true;
+        u->logLine = tracker->appName + L": " + l10n::Tr(STR_STAGE_DOWNLOADING) +
+                     L" (" + FormatByteSize((unsigned long long)progress.totalBytes) + L")";
+    }
+    u->downloading = true;
+    u->bytesDownloaded = progress.bytesDownloaded;
+    u->totalBytes = progress.totalBytes;
+    u->bytesPerSec = tracker->smoothedSpeed;
+    u->stalledSeconds = stalledSec;
+    u->finished = false;
+    PostInstallProgress(tracker->window, u);
+    return InterlockedExchangeAdd(&g_InstallCancelRequested, 0) == 0;
 }
 
 static int CompareVersions(const std::wstring& left, const std::wstring& right) {
@@ -2381,12 +3054,20 @@ static std::wstring FirstDownloadableDistribution(const std::wstring& json) {
 }
 
 static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, HWND window,
+                          int itemIndex, int itemTotal,
                           const std::wstring& installedVersion = L"", bool* alreadyCurrent = NULL) {
     if (alreadyCurrent) *alreadyCurrent = false;
+    if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) return false;
+
+    PostInstallStage(window, itemIndex, itemTotal, name,
+                     l10n::Tr(STR_STAGE_FETCHING),
+                     name + L": " + l10n::Tr(STR_STAGE_FETCHING));
     WCHAR url[256];
     wsprintfW(url, API_URL L"/v3/apps/%d/distributions/", appId);
     std::wstring response;
     if (!FetchText(url, response)) return false;
+    if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) return false;
+
     std::wstring distribution = FirstDownloadableDistribution(response);
     if (distribution.empty()) return false;
     std::wstring link = JsonString(distribution, L"download_url");
@@ -2409,7 +3090,22 @@ static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, 
     wsprintfW(filename, L"distribution_%d.tmp", appId);
     std::wstring downloadPath = downloadDirectory + L"\\" + filename;
     DeleteFileW(downloadPath.c_str());
-    if (!lunacompanion::HttpsDownload(downloadUrl, downloadPath, L"")) return false;
+
+    PostInstallStage(window, itemIndex, itemTotal, name, l10n::Tr(STR_STAGE_DOWNLOADING));
+    DWORD now = GetTickCount();
+    InstallDownloadTracker tracker{window, itemIndex, itemTotal, name, 0, 0, now, now, 0.0, false};
+    if (!lunacompanion::HttpsDownload(downloadUrl, downloadPath, L"", InstallDownloadCallback, &tracker)) {
+        DeleteFileW(downloadPath.c_str());
+        return false;
+    }
+    if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) {
+        DeleteFileW(downloadPath.c_str());
+        return false;
+    }
+
+    PostInstallStage(window, itemIndex, itemTotal, name,
+                     l10n::Tr(STR_STAGE_PREPARING),
+                     name + L": " + l10n::Tr(STR_STAGE_PREPARING));
     std::wstring extension = archivePath.empty() ? DownloadedExtension(downloadPath) : L".zip";
     std::wstring packagePath = downloadDirectory + L"\\distribution_" + std::to_wstring(appId) + extension;
     DeleteFileW(packagePath.c_str());
@@ -2420,6 +3116,9 @@ static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, 
     bool installer = type == L"installer";
     bool program = type == L"program";
     if (archivePath.empty() && installer) {
+        PostInstallStage(window, itemIndex, itemTotal, name,
+                         l10n::Tr(STR_STAGE_INSTALLER),
+                         name + L": " + l10n::Tr(STR_STAGE_INSTALLER));
         if (LaunchInstaller(packagePath)) return true;
         return RegisterFallbackFile(appId, name, version, packagePath, systemWide);
     }
@@ -2435,23 +3134,44 @@ static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, 
     if (!archivePath.empty()) {
         if (installer) {
             std::wstring staging = downloadDirectory + L"\\installer_" + std::to_wstring(appId);
+            std::wstring resolvedPath;
             std::wstring executable;
-            if (ExtractZipArchive(packagePath, staging, archivePath)) {
-                executable = staging + L"\\" + archivePath;
+            PostInstallStage(window, itemIndex, itemTotal, name,
+                             l10n::Tr(STR_STAGE_EXTRACTING),
+                             name + L": " + l10n::Tr(STR_STAGE_EXTRACTING));
+            if (ExtractZipArchive(packagePath, staging, archivePath, resolvedPath,
+                                  window, itemIndex, itemTotal, name)) {
+                executable = staging + L"\\" + resolvedPath;
+                PostInstallStage(window, itemIndex, itemTotal, name,
+                                 l10n::Tr(STR_STAGE_INSTALLER),
+                                 name + L": " + l10n::Tr(STR_STAGE_INSTALLER));
                 if (LaunchInstaller(executable)) return true;
                 if (RegisterFallbackFile(appId, name, version, executable, systemWide)) return true;
             }
+            if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) return false;
             return RegisterFallbackFile(appId, name, version, packagePath, systemWide);
         }
+        std::wstring resolvedPath;
         std::wstring executable;
-        if (program && ExtractZipArchive(packagePath, folder, archivePath)) {
-            executable = folder + L"\\" + archivePath;
+        PostInstallStage(window, itemIndex, itemTotal, name,
+                         l10n::Tr(STR_STAGE_EXTRACTING),
+                         name + L": " + l10n::Tr(STR_STAGE_EXTRACTING));
+        if (program && ExtractZipArchive(packagePath, folder, archivePath, resolvedPath,
+                                         window, itemIndex, itemTotal, name)) {
+            executable = folder + L"\\" + resolvedPath;
+            PostInstallStage(window, itemIndex, itemTotal, name,
+                             l10n::Tr(STR_STAGE_INSTALLING),
+                             name + L": " + l10n::Tr(STR_STAGE_INSTALLING));
             if (GetFileAttributesW(executable.c_str()) != INVALID_FILE_ATTRIBUTES)
                 return RegisterLunaProgram(appId, name, version, folder, executable, false, systemWide);
         }
+        if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) return false;
         return RegisterFallbackFile(appId, name, version, packagePath, systemWide);
     }
 
+    PostInstallStage(window, itemIndex, itemTotal, name,
+                     l10n::Tr(STR_STAGE_INSTALLING),
+                     name + L": " + l10n::Tr(STR_STAGE_INSTALLING));
     if (program) {
         std::wstring executable;
         if (CopyIntoProgramFolder(packagePath, folder, executable))
@@ -2468,17 +3188,22 @@ struct LunaUpdateContext {
 
 static DWORD WINAPI LunaUpdateThread(LPVOID parameter) {
     std::unique_ptr<LunaUpdateContext> context(static_cast<LunaUpdateContext*>(parameter));
-    PostInstallStatus(context->window, L"Checking for updates: " + context->app.name);
     bool alreadyCurrent = false;
     bool installed = InstallOneApp(context->app.appId, context->app.name,
                                    context->app.systemWide, context->window,
-                                   context->app.version, &alreadyCurrent);
-    if (alreadyCurrent)
-        PostInstallStatus(context->window, context->app.name + L" is already up to date");
+                                   1, 1, context->app.version, &alreadyCurrent);
+    bool cancelled = InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0;
+    std::wstring summary;
+    if (cancelled)
+        summary = l10n::Tr(STR_STAGE_CANCELLED);
+    else if (alreadyCurrent)
+        summary = l10n::Tr(STR_STAGE_UP_TO_DATE);
     else if (installed)
-        PostInstallStatus(context->window, context->app.name + L" updated successfully");
+        summary = l10n::Tr(STR_STAGE_DONE);
     else
-        PostInstallStatus(context->window, L"Update failed: " + context->app.name);
+        summary = l10n::Tr(STR_STAGE_FAILED);
+    PostInstallStage(context->window, 1, 1, context->app.name, summary,
+                     context->app.name + L": " + summary, true);
     InterlockedExchange(&g_InstallInProgress, 0);
     PostMessageW(context->window, WM_INSTALL_COMPLETE, 0, 0);
     return 0;
@@ -2487,6 +3212,8 @@ static DWORD WINAPI LunaUpdateThread(LPVOID parameter) {
 static void StartLunaUpdate(HWND window) {
     const InstalledApp* app = SelectedInstalledApp();
     if (!app || app->appId <= 0 || InterlockedExchange(&g_InstallInProgress, 1)) return;
+    InterlockedExchange(&g_InstallCancelRequested, 0);
+    ShowInstallProgressWindow(window, true);
     LunaUpdateContext* context = new LunaUpdateContext{window, *app};
     SetInstalledToolbarState();
     HANDLE thread = CreateThread(NULL, 0, LunaUpdateThread, context, 0, NULL);
@@ -2503,16 +3230,37 @@ static void StartLunaUpdate(HWND window) {
 static DWORD WINAPI InstallSelectedAppsThread(LPVOID parameter) {
     std::unique_ptr<InstallBatchContext> context(static_cast<InstallBatchContext*>(parameter));
     int completed = 0;
-    for (int appId : context->appIds) {
+    int total = (int)context->appIds.size();
+    for (int idx = 0; idx < total; ++idx) {
+        if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) break;
+        int appId = context->appIds[idx];
         std::map<int, AppRow>::const_iterator app = context->apps.find(appId);
         std::wstring name = app == context->apps.end() ? L"App" : app->second.name;
-        PostInstallStatus(context->window, L"Installing " + name + L"...");
-        if (InstallOneApp(appId, name, context->systemWide, context->window)) ++completed;
+        bool ok = InstallOneApp(appId, name, context->systemWide, context->window,
+                                idx + 1, total);
+        if (ok) {
+            ++completed;
+            PostInstallStage(context->window, idx + 1, total, name,
+                             l10n::Tr(STR_STAGE_DONE),
+                             name + L": " + l10n::Tr(STR_STAGE_DONE));
+        } else if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) {
+            PostInstallStage(context->window, idx + 1, total, name,
+                             l10n::Tr(STR_STAGE_CANCELLED),
+                             name + L": " + l10n::Tr(STR_STAGE_CANCELLED));
+            break;
+        } else {
+            PostInstallStage(context->window, idx + 1, total, name,
+                             l10n::Tr(STR_STAGE_FAILED),
+                             name + L": " + l10n::Tr(STR_STAGE_FAILED));
+        }
     }
-    WCHAR result[128];
-    wsprintfW(result, L"Finished: %d of %d apps processed", completed,
-              (int)context->appIds.size());
-    PostInstallStatus(context->window, result);
+    bool cancelled = InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0;
+    WCHAR result[160];
+    wsprintfW(result, L"%s (%d / %d)",
+              cancelled ? l10n::Tr(STR_STAGE_CANCELLED) : l10n::Tr(STR_STAGE_DONE),
+              completed, total);
+    PostInstallStage(context->window, total, total, l10n::Tr(STR_INSTALL_PROGRESS_TITLE),
+                     result, result, true);
     InterlockedExchange(&g_InstallInProgress, 0);
     PostMessageW(context->window, WM_INSTALL_COMPLETE, 0, 0);
     return 0;
@@ -2524,6 +3272,8 @@ static void StartSelectedAppsInstall(HWND window) {
         return;
     }
     if (InterlockedExchange(&g_InstallInProgress, 1)) return;
+    InterlockedExchange(&g_InstallCancelRequested, 0);
+    ShowInstallProgressWindow(window, true);
     InstallBatchContext* context = new InstallBatchContext;
     context->window = window;
     context->appIds = g_SelectedAppIds;
@@ -3015,8 +3765,13 @@ static void UpdateStatusProgress() {
     g_StatusProgressActive = Busy;
     if (Busy) {
         ShowWindow(g_StatusProgress, SW_SHOW);
-        SendMessageW(g_StatusProgress, PBM_SETMARQUEE, TRUE, PROGRESS_MARQUEE_SPEED);
+        if (!g_StatusProgressDeterminate)
+            SetProgressBarMode(g_StatusProgress, false);
     } else {
+        g_StatusProgressDeterminate = false;
+        LONG_PTR style = GetWindowLongPtrW(g_StatusProgress, GWL_STYLE);
+        if ((style & PBS_MARQUEE) == 0)
+            SetWindowLongPtrW(g_StatusProgress, GWL_STYLE, style | PBS_MARQUEE);
         SendMessageW(g_StatusProgress, PBM_SETMARQUEE, FALSE, 0);
         ShowWindow(g_StatusProgress, SW_HIDE);
     }
@@ -3455,7 +4210,14 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             break;
         }
 
+        case WM_INSTALL_PROGRESS: {
+            std::unique_ptr<InstallProgressUpdate> update(reinterpret_cast<InstallProgressUpdate*>(lParam));
+            HandleInstallProgressUpdate(*update);
+            break;
+        }
+
         case WM_INSTALL_COMPLETE: {
+            g_StatusProgressDeterminate = false;
             if (g_AppListMode == AppListMode_InstalledViaLuna) {
                 SetInstalledToolbarState();
                 StartInstalledAppsLoad(Hwnd, true);
@@ -3834,6 +4596,14 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
         case WM_NOTIFY: {
             LPNMHDR Notification = (LPNMHDR)lParam;
+            if (Notification->hwndFrom == g_StatusHandle &&
+                Notification->code == NM_CLICK) {
+                if (g_InstallDialog) {
+                    ShowWindow(g_InstallDialog, SW_SHOW);
+                    SetForegroundWindow(g_InstallDialog);
+                }
+                break;
+            }
             if (Notification->hwndFrom == g_TreeHandle &&
                 Notification->code == TVN_SELCHANGEDW) {
                 NMTREEVIEWW* treeNotification = reinterpret_cast<NMTREEVIEWW*>(lParam);
@@ -3984,6 +4754,7 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_DESTROY: {
+            if (g_InstallDialog) DestroyWindow(g_InstallDialog);
             PostQuitMessage(0);
             return 0;
         }

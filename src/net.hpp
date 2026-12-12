@@ -17,9 +17,20 @@ bool HttpsFetch(const std::wstring& url,
                 const std::wstring& headers,
                 std::wstring& out);
 
+struct DownloadProgress {
+    unsigned long long bytesDownloaded;
+    long long totalBytes; // -1 when server does not report Content-Length
+};
+
+// Return false from the callback to cancel the download immediately.
+typedef bool (*DownloadProgressCallback)(const DownloadProgress& progress,
+                                         void* userData);
+
 // Same as HttpsFetch, but writes the raw response body to |path|.
 bool HttpsDownload(const std::wstring& url,
                    const std::wstring& path,
-                   const std::wstring& headers);
+                   const std::wstring& headers,
+                   DownloadProgressCallback onProgress = nullptr,
+                   void* userData = nullptr);
 
 } // namespace lunacompanion
