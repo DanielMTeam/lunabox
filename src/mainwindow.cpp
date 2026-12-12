@@ -884,22 +884,42 @@ static LRESULT CALLBACK ScreenshotWindowProc(HWND window, UINT message,
         HDC dc = BeginPaint(window, &paint);
         RECT client;
         GetClientRect(window, &client);
-        HDC bitmapDc = CreateCompatibleDC(dc);
-        HGDIOBJ previous = SelectObject(bitmapDc, g_ScreenshotBitmap);
-        BITMAP bitmap;
-        GetObjectW(g_ScreenshotBitmap, sizeof(bitmap), &bitmap);
-        INT x = (client.right - bitmap.bmWidth) / 2;
-        INT y = (client.bottom - bitmap.bmHeight) / 2;
-        SetStretchBltMode(dc, HALFTONE);
-        StretchBlt(dc, x, y, bitmap.bmWidth, bitmap.bmHeight,
-                   bitmapDc, 0, 0, bitmap.bmWidth, bitmap.bmHeight, SRCCOPY);
-        SelectObject(bitmapDc, previous);
-        DeleteDC(bitmapDc);
+        INT width = client.right - client.left;
+        INT height = client.bottom - client.top;
+        if (width > 0 && height > 0) {
+            HDC memDc = CreateCompatibleDC(dc);
+            HBITMAP memBitmap = CreateCompatibleBitmap(dc, width, height);
+            HGDIOBJ oldMemBitmap = SelectObject(memDc, memBitmap);
+
+            FillRect(memDc, &client, GetSysColorBrush(COLOR_BTNFACE));
+
+            HDC bitmapDc = CreateCompatibleDC(dc);
+            HGDIOBJ previous = SelectObject(bitmapDc, g_ScreenshotBitmap);
+            BITMAP bitmap;
+            GetObjectW(g_ScreenshotBitmap, sizeof(bitmap), &bitmap);
+            INT x = (width - bitmap.bmWidth) / 2;
+            INT y = (height - bitmap.bmHeight) / 2;
+            SetStretchBltMode(memDc, HALFTONE);
+            StretchBlt(memDc, x, y, bitmap.bmWidth, bitmap.bmHeight,
+                       bitmapDc, 0, 0, bitmap.bmWidth, bitmap.bmHeight, SRCCOPY);
+            SelectObject(bitmapDc, previous);
+            DeleteDC(bitmapDc);
+
+            BitBlt(dc, 0, 0, width, height, memDc, 0, 0, SRCCOPY);
+            SelectObject(memDc, oldMemBitmap);
+            DeleteObject(memBitmap);
+            DeleteDC(memDc);
+        }
         EndPaint(window, &paint);
         return 0;
     }
-    if (message == WM_ERASEBKGND && g_ScreenshotBitmap)
+    if (message == WM_ERASEBKGND) {
+        if (g_ScreenshotBitmap) return 1;
+        RECT client;
+        GetClientRect(window, &client);
+        FillRect(reinterpret_cast<HDC>(wParam), &client, GetSysColorBrush(COLOR_BTNFACE));
         return 1;
+    }
     return CallWindowProcW(g_OriginalScreenshotProc, window, message, wParam, lParam);
 }
 
@@ -2854,7 +2874,7 @@ static HWND WINAPI AddDetails(HWND WindowHandle) {
                                            0, 0, ScaleDpi(300), ScaleDpi(40), DetailsHandle, NULL,
                                            GetModuleHandle(NULL), NULL);
     g_DetailsScreenshot = CreateWindowExW(WS_EX_CLIENTEDGE, L"STATIC", l10n::Tr(STR_SCREENSHOT_UNAVAILABLE),
-                                          WS_CHILD | SS_CENTER | SS_CENTERIMAGE | SS_BITMAP | SS_NOPREFIX,
+                                          WS_CHILD | WS_CLIPCHILDREN | SS_CENTER | SS_CENTERIMAGE | SS_BITMAP | SS_NOPREFIX,
                                           0, 0, ScaleDpi(180), ScaleDpi(80), DetailsHandle, NULL,
                                           GetModuleHandle(NULL), NULL);
     g_OriginalScreenshotProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
