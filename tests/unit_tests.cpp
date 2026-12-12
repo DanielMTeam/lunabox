@@ -337,6 +337,29 @@ void TestPlatformDetectionAndFiltering() {
     EXPECT(JsonInteger(anyDist, L"id") == 10);
 }
 
+void TestPaginationHelpers() {
+    EXPECT(PageTotalCount(L"{\"count\":865,\"next\":\"https://api.lunastore.app/v3/apps/?offset=100\"}") == 865);
+    EXPECT(PageTotalCount(L"{\"count\":0,\"next\":null}") == 0);
+    EXPECT(PageTotalCount(L"{\"next\":null}") == 0);
+
+    std::vector<int> xpOffsets = BuildRemainingPageOffsets(865, 100);
+    EXPECT(xpOffsets.size() == 8);
+    if (xpOffsets.size() == 8) {
+        EXPECT(xpOffsets[0] == 100);
+        EXPECT(xpOffsets[1] == 200);
+        EXPECT(xpOffsets[7] == 800);
+    }
+
+    std::vector<int> exactOffsets = BuildRemainingPageOffsets(200, 100);
+    EXPECT(exactOffsets.size() == 1 && exactOffsets[0] == 100);
+
+    std::vector<int> singlePage = BuildRemainingPageOffsets(100, 100);
+    EXPECT(singlePage.empty());
+
+    std::vector<int> emptyOffsets = BuildRemainingPageOffsets(0, 100);
+    EXPECT(emptyOffsets.empty());
+}
+
 } // namespace
 
 int main() {
@@ -347,6 +370,7 @@ int main() {
     TestTranslationsIntegrity();
     TestGitHubReleaseParserAndSha256();
     TestPlatformDetectionAndFiltering();
+    TestPaginationHelpers();
 
     std::printf("LunaBox unit tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

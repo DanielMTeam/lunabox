@@ -685,7 +685,7 @@ bool RequestOnce(const std::string& url, const std::string& headers,
                           "Host: " + parts.host;
     if (parts.port != 443)
         request += ":" + std::to_string(parts.port);
-    request += "\r\nConnection: close\r\nAccept: */*\r\n";
+    request += "\r\nConnection: keep-alive\r\nAccept: */*\r\n";
     request += headers;
     if (!headers.empty() && headers[headers.size() - 1] != '\n')
         request += "\r\n";

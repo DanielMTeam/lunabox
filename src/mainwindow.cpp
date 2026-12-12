@@ -157,13 +157,15 @@ static DWORD g_TreeWidth = 0;
 static BOOL g_Dragging = FALSE;
 static BOOL g_DetailsExpanded = FALSE;
 static BOOL g_DetailsVisible = FALSE;
-static volatile LONG g_LoadInProgress = 0;
+static volatile LONG g_GeneralAppsLoadCount = 0;
+static volatile LONG g_CatalogGeneration = 0;
+static LONG g_PartialAppsGeneration = 0;
 static int g_ScreenshotRequestedAppId = 0;
 static int g_ScreenshotIndex = 0;
 static volatile LONG g_SelectedCategoryId = 0;
 static volatile LONG g_PriorityIconAppId = 0;
-static volatile LONG g_IconLoaderRunning = 0;
-static volatile LONG g_VersionLoaderRunning = 0;
+static volatile LONG g_IconLoaderGeneration = 0;
+static volatile LONG g_IconLoaderActiveThreads = 0;
 static volatile LONG g_PriorityCategoryIconId = 0;
 static volatile LONG g_CategoryIconLoaderRunning = 0;
 static volatile LONG g_CategoriesLoadCount = 0;
@@ -521,6 +523,18 @@ struct AppsLoadedMessage {
     bool fromCache;
     std::wstring query;
     std::wstring platform;
+    LONG generation;
+    int totalExpected;
+};
+
+struct ReadyIcon {
+    int appId;
+    HBITMAP bitmap;
+};
+
+struct IconBatchMessage {
+    LONG generation;
+    std::vector<ReadyIcon> icons;
 };
 
 struct AppVersionMessage {
@@ -533,6 +547,8 @@ struct CategoriesLoadedMessage {
 };
 
 static std::vector<AppRow> g_Apps;
+static std::map<int, INT> g_AppRowIndex;
+static std::map<int, INT> g_AppImageIndex;
 static std::map<int, std::wstring> g_AppVersions;
 static std::map<std::wstring, std::vector<AppRow>> g_SearchCatalogs;
 static std::vector<CategoryRow> g_Categories;
@@ -885,21 +901,146 @@ static bool DownloadAsset(const std::wstring& sourceUrl, const std::wstring& pat
     return lunacompanion::HttpsDownload(url, path, L"");
 }
 
-static bool FetchAllPages(const std::wstring& baseUrl, std::wstring& response) {
+struct PageFetchTask {
+    std::wstring baseUrl;
+    wchar_t separator;
+    int pageSize;
+    std::vector<int> offsets;
+    std::vector<std::wstring> results;
+    volatile LONG nextIndex;
+    volatile LONG* generationPtr;
+    LONG expectedGeneration;
+};
+
+static DWORD WINAPI PageFetchWorkerThread(LPVOID parameter) {
+    PageFetchTask* task = static_cast<PageFetchTask*>(parameter);
+    for (;;) {
+        if (task->generationPtr &&
+            InterlockedExchangeAdd(task->generationPtr, 0) != task->expectedGeneration)
+            break;
+        LONG idx = InterlockedIncrement(&task->nextIndex) - 1;
+        if (idx < 0 || (size_t)idx >= task->offsets.size())
+            break;
+        int offset = task->offsets[(size_t)idx];
+        std::wstring url = task->baseUrl + task->separator +
+                           L"limit=" + std::to_wstring(task->pageSize) +
+                           L"&offset=" + std::to_wstring(offset);
+        std::wstring page;
+        if (!FetchText(url, page) || page.empty()) {
+            if (task->generationPtr &&
+                InterlockedExchangeAdd(task->generationPtr, 0) != task->expectedGeneration)
+                break;
+            page.clear();
+            FetchText(url, page);
+        }
+        if (!page.empty()) {
+            task->results[(size_t)idx] = std::move(page);
+        }
+    }
+    return 0;
+}
+
+typedef void (*FirstPageCallback)(const std::wstring& page0, int totalCount, void* userData);
+
+static bool FetchAllPages(const std::wstring& baseUrl, std::wstring& response,
+                          FirstPageCallback onFirstPage = NULL, void* userData = NULL,
+                          volatile LONG* generationPtr = NULL, LONG expectedGeneration = 0) {
     const int pageSize = 100;
     const wchar_t separator = baseUrl.find(L'?') == std::wstring::npos ? L'?' : L'&';
     response.clear();
-    bool fetchedAny = false;
-    for (int offset = 0;; offset += pageSize) {
+
+    std::wstring firstUrl = baseUrl + separator + L"limit=" + std::to_wstring(pageSize) + L"&offset=0";
+    std::wstring firstPage;
+    if (!FetchText(firstUrl, firstPage) || firstPage.empty())
+        return false;
+
+    bool hasNext = PageHasNext(firstPage);
+    int totalCount = PageTotalCount(firstPage);
+    if (onFirstPage && hasNext) {
+        onFirstPage(firstPage, totalCount, userData);
+    }
+
+    if (!hasNext) {
+        response = std::move(firstPage);
+        return true;
+    }
+
+    if (generationPtr && InterlockedExchangeAdd(generationPtr, 0) != expectedGeneration)
+        return false;
+
+    std::vector<int> offsets = BuildRemainingPageOffsets(totalCount, pageSize);
+    if (!offsets.empty()) {
+        PageFetchTask task;
+        task.baseUrl = baseUrl;
+        task.separator = separator;
+        task.pageSize = pageSize;
+        task.offsets = std::move(offsets);
+        task.results.resize(task.offsets.size());
+        task.nextIndex = 0;
+        task.generationPtr = generationPtr;
+        task.expectedGeneration = expectedGeneration;
+
+        const size_t kMaxWorkers = 4;
+        size_t workerCount = task.offsets.size() < kMaxWorkers ? task.offsets.size() : kMaxWorkers;
+        HANDLE threads[kMaxWorkers] = {};
+        DWORD created = 0;
+        for (size_t i = 0; i < workerCount; ++i) {
+            HANDLE h = CreateThread(NULL, 0, PageFetchWorkerThread, &task, 0, NULL);
+            if (h) threads[created++] = h;
+        }
+        if (created > 0) {
+            WaitForMultipleObjects(created, threads, TRUE, INFINITE);
+            for (DWORD i = 0; i < created; ++i) CloseHandle(threads[i]);
+        } else {
+            PageFetchWorkerThread(&task);
+        }
+
+        if (generationPtr && InterlockedExchangeAdd(generationPtr, 0) != expectedGeneration)
+            return false;
+
+        size_t totalChars = firstPage.size();
+        for (const std::wstring& p : task.results) totalChars += p.size();
+        response.reserve(totalChars);
+        response = std::move(firstPage);
+        for (const std::wstring& p : task.results) {
+            if (!p.empty()) response += p;
+        }
+        return true;
+    }
+
+    response = std::move(firstPage);
+    for (int offset = pageSize;; offset += pageSize) {
+        if (generationPtr && InterlockedExchangeAdd(generationPtr, 0) != expectedGeneration)
+            return false;
         std::wstring url = baseUrl + separator + L"limit=" + std::to_wstring(pageSize) +
                            L"&offset=" + std::to_wstring(offset);
         std::wstring page;
         if (!FetchText(url, page) || page.empty()) break;
         response += page;
-        fetchedAny = true;
         if (!PageHasNext(page)) break;
     }
-    return fetchedAny;
+    return true;
+}
+
+struct PartialLoadCallbackData {
+    HWND window;
+    WPARAM categoryWParam;
+    std::wstring query;
+    std::wstring platform;
+    LONG generation;
+};
+
+static void OnFirstAppsPageLoaded(const std::wstring& page0, int totalCount, void* userData) {
+    PartialLoadCallbackData* cb = static_cast<PartialLoadCallbackData*>(userData);
+    if (!cb || InterlockedExchangeAdd(&g_CatalogGeneration, 0) != cb->generation)
+        return;
+    std::vector<AppRow> partialApps = ParseApps(page0);
+    if (partialApps.empty()) return;
+    for (AppRow& app : partialApps) app.iconPath = IconPath(app.id);
+    AppsLoadedMessage* msg = new AppsLoadedMessage{
+        std::move(partialApps), false, cb->query, cb->platform, cb->generation, totalCount};
+    if (!PostMessageW(cb->window, WM_APPS_PARTIAL, cb->categoryWParam, reinterpret_cast<LPARAM>(msg)))
+        delete msg;
 }
 
 struct CategoriesLoadContext {
@@ -1019,14 +1160,18 @@ struct CategoryAppsLoadContext {
     int categoryId;
     std::wstring platform;
     bool forceRefresh;
+    LONG generation;
 };
 
-static bool FetchAllCategoryPages(int categoryId, const std::wstring& platform, std::wstring& response) {
+static bool FetchAllCategoryPages(int categoryId, const std::wstring& platform, std::wstring& response,
+                                  PartialLoadCallbackData* cbData = NULL) {
     std::wstring baseUrl = std::wstring(API_URL) + L"/v3/categories/" +
                            std::to_wstring(categoryId) + L"/apps/";
     if (!platform.empty())
         baseUrl += L"?platform=" + platform;
-    return FetchAllPages(baseUrl, response);
+    return FetchAllPages(baseUrl, response,
+                         cbData ? OnFirstAppsPageLoaded : NULL, cbData,
+                         &g_CatalogGeneration, cbData ? cbData->generation : 0);
 }
 
 static DWORD WINAPI CategoryAppsLoadThread(LPVOID parameter) {
@@ -1035,24 +1180,31 @@ static DWORD WINAPI CategoryAppsLoadThread(LPVOID parameter) {
     std::wstring response;
     bool fromCache = false;
     std::wstring cachePath = DataDiskEnabled() ? CategoryAppsCachePath(context->categoryId, context->platform) : L"";
+    PartialLoadCallbackData cbData{
+        context->window, (WPARAM)context->categoryId, L"", context->platform, context->generation};
     if (DataDiskEnabled() && !context->forceRefresh &&
         CacheFileValid(cachePath, DataTtlSeconds()) &&
         ReadFileText(cachePath, response) && !response.empty()) {
         fromCache = true;
-    } else if (FetchAllCategoryPages(context->categoryId, context->platform, response) && !response.empty()) {
+    } else if (FetchAllCategoryPages(context->categoryId, context->platform, response, &cbData) && !response.empty()) {
         if (DataDiskEnabled()) WriteFileText(cachePath, response);
     } else if (DataDiskEnabled() && !context->forceRefresh) {
         fromCache = ReadFileText(cachePath, response) && !response.empty();
     }
-    if (!response.empty())
+    if (!response.empty() &&
+        InterlockedExchangeAdd(&g_CatalogGeneration, 0) == context->generation) {
         apps = ParseApps(response);
-    for (AppRow& app : apps) app.iconPath = IconPath(app.id);
+        for (AppRow& app : apps) app.iconPath = IconPath(app.id);
+    }
+    int totalCount = (int)apps.size();
     PostMessageW(context->window, WM_APPS_LOADED, (WPARAM)context->categoryId,
-                 reinterpret_cast<LPARAM>(new AppsLoadedMessage{apps, fromCache, L"", context->platform}));
+                 reinterpret_cast<LPARAM>(new AppsLoadedMessage{
+                     std::move(apps), fromCache, L"", context->platform, context->generation, totalCount}));
     return 0;
 }
 
 static void StartCategoryAppsLoad(HWND window, int categoryId, bool forceRefresh = false) {
+    LONG generation = InterlockedIncrement(&g_CatalogGeneration);
     InterlockedIncrement(&g_CategoryAppsLoadCount);
     UpdateStatusProgress();
     SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_LOADING_CATEGORY_APPS));
@@ -1060,12 +1212,15 @@ static void StartCategoryAppsLoad(HWND window, int categoryId, bool forceRefresh
     if (DataSessionEnabled() && !forceRefresh) {
         std::map<int, std::vector<AppRow>>::const_iterator cached = g_CategoryCatalogs.find(categoryId);
         if (cached != g_CategoryCatalogs.end()) {
+            int total = (int)cached->second.size();
             PostMessageW(window, WM_APPS_LOADED, (WPARAM)categoryId,
-                         reinterpret_cast<LPARAM>(new AppsLoadedMessage{cached->second, true, L"", platform}));
+                         reinterpret_cast<LPARAM>(new AppsLoadedMessage{
+                             cached->second, true, L"", platform, generation, total}));
             return;
         }
     }
-    CategoryAppsLoadContext* context = new CategoryAppsLoadContext{window, categoryId, platform, forceRefresh};
+    CategoryAppsLoadContext* context = new CategoryAppsLoadContext{
+        window, categoryId, platform, forceRefresh, generation};
     HANDLE thread = CreateThread(NULL, 0, CategoryAppsLoadThread, context, 0, NULL);
     if (thread) CloseHandle(thread);
     else {
@@ -1080,9 +1235,11 @@ struct LoadAppsContext {
     std::wstring query;
     std::wstring platform;
     bool forceRefresh;
+    LONG generation;
 };
 
-static bool FetchAllSearchPages(const std::wstring& escapedQuery, const std::wstring& platform, std::wstring& response) {
+static bool FetchAllSearchPages(const std::wstring& escapedQuery, const std::wstring& platform,
+                                std::wstring& response, PartialLoadCallbackData* cbData = NULL) {
     std::wstring baseUrl = std::wstring(API_URL) + L"/v3/apps/";
     bool hasQuery = false;
     if (!escapedQuery.empty() && escapedQuery != L"*" && escapedQuery != L"%2A" &&
@@ -1094,7 +1251,9 @@ static bool FetchAllSearchPages(const std::wstring& escapedQuery, const std::wst
         baseUrl += hasQuery ? L"&platform=" : L"?platform=";
         baseUrl += platform;
     }
-    return FetchAllPages(baseUrl, response);
+    return FetchAllPages(baseUrl, response,
+                         cbData ? OnFirstAppsPageLoaded : NULL, cbData,
+                         &g_CatalogGeneration, cbData ? cbData->generation : 0);
 }
 
 static DWORD WINAPI LoadAppsThread(LPVOID parameter) {
@@ -1109,128 +1268,186 @@ static DWORD WINAPI LoadAppsThread(LPVOID parameter) {
     std::wstring response;
     bool fromCache = false;
     std::wstring cachePath = DataDiskEnabled() ? GeneralAppsCachePath(context->query, context->platform) : L"";
+    PartialLoadCallbackData cbData{
+        context->window, 0, context->query, context->platform, context->generation};
     if (DataDiskEnabled() && !context->forceRefresh &&
         CacheFileValid(cachePath, DataTtlSeconds()) && ReadFileText(cachePath, response)) {
         fromCache = true;
-    } else if (FetchAllSearchPages(escapedQuery, context->platform, response)) {
+    } else if (FetchAllSearchPages(escapedQuery, context->platform, response, &cbData)) {
         if (DataDiskEnabled()) WriteFileText(cachePath, response);
     } else if (DataDiskEnabled() && !context->forceRefresh) {
         fromCache = ReadFileText(cachePath, response);
     }
     std::vector<AppRow> apps;
-    if (!response.empty())
+    if (!response.empty() &&
+        InterlockedExchangeAdd(&g_CatalogGeneration, 0) == context->generation) {
         apps = ParseApps(response);
-    for (AppRow& app : apps) app.iconPath = IconPath(app.id);
+        for (AppRow& app : apps) app.iconPath = IconPath(app.id);
+    }
+    int totalCount = (int)apps.size();
     PostMessageW(context->window, WM_APPS_LOADED, 0,
-                 reinterpret_cast<LPARAM>(new AppsLoadedMessage{apps, fromCache, context->query, context->platform}));
+                 reinterpret_cast<LPARAM>(new AppsLoadedMessage{
+                     std::move(apps), fromCache, context->query, context->platform,
+                     context->generation, totalCount}));
     return 0;
 }
 
 struct IconLoadContext {
     HWND window;
+    LONG generation;
     std::vector<AppRow> apps;
+    std::vector<bool> completed;
 };
 
 static HBITMAP LoadScaledBitmap(const std::wstring& path, UINT width, UINT height);
 
-static void NotifyIconLoaded(HWND window, const AppRow& app) {
-    if (app.iconPath.empty()) return;
+static void FlushIconBatch(HWND window, LONG generation, std::vector<ReadyIcon>& batch) {
+    if (batch.empty()) return;
+    IconBatchMessage* msg = new IconBatchMessage{generation, std::move(batch)};
+    batch.clear();
+    if (!PostMessageW(window, WM_ICONS_BATCH, 0, reinterpret_cast<LPARAM>(msg))) {
+        for (ReadyIcon& item : msg->icons) {
+            if (item.bitmap) DeleteObject(item.bitmap);
+        }
+        delete msg;
+    }
+}
+
+static void DiscardIconBatch(std::vector<ReadyIcon>& batch) {
+    for (ReadyIcon& item : batch) {
+        if (item.bitmap) DeleteObject(item.bitmap);
+    }
+    batch.clear();
+}
+
+static HBITMAP PrepareAppIconBitmap(const AppRow& app, bool allowNetwork) {
+    if (app.iconPath.empty()) return NULL;
     bool present = GetFileAttributesW(app.iconPath.c_str()) != INVALID_FILE_ATTRIBUTES;
     bool fresh = MediaDiskEnabled() && present && CacheFileValid(app.iconPath, MediaTtlSeconds());
     if (!present || !fresh) {
+        if (!allowNetwork) return NULL;
         if (present) DeleteFileW(app.iconPath.c_str());
-        if (!DownloadAsset(app.iconUrl, app.iconPath)) return;
+        if (!DownloadAsset(app.iconUrl, app.iconPath)) return NULL;
     }
-    if (!LoadScaledBitmap(app.iconPath, ScaleDpi(32), ScaleDpi(32))) {
+    UINT iconSize = (UINT)ScaleDpi(32);
+    HBITMAP bmp = LoadScaledBitmap(app.iconPath, iconSize, iconSize);
+    if (!bmp && allowNetwork) {
         DeleteFileW(app.iconPath.c_str());
-        if (!DownloadAsset(app.iconUrl, app.iconPath)) return;
+        if (DownloadAsset(app.iconUrl, app.iconPath))
+            bmp = LoadScaledBitmap(app.iconPath, iconSize, iconSize);
     }
-    PostMessageW(window, WM_ICON_LOADED, 0,
-                 reinterpret_cast<LPARAM>(new AppRow(app)));
+    return bmp;
 }
 
 static DWORD WINAPI IconLoaderThread(LPVOID parameter) {
     std::unique_ptr<IconLoadContext> context(static_cast<IconLoadContext*>(parameter));
-    std::vector<bool> completed(context->apps.size(), false);
-    for (size_t completedCount = 0; completedCount < context->apps.size();) {
+    std::vector<ReadyIcon> batch;
+    batch.reserve(16);
+    DWORD lastFlush = GetTickCount();
+
+    auto isCancelled = [&]() -> bool {
+        return InterlockedExchangeAdd(&g_IconLoaderGeneration, 0) != context->generation;
+    };
+
+    auto processPriority = [&]() {
         LONG priorityId = InterlockedExchangeAdd(&g_PriorityIconAppId, 0);
-        size_t selected = context->apps.size();
-        if (priorityId) {
-            for (size_t index = 0; index < context->apps.size(); ++index) {
-                if (!completed[index] && context->apps[index].id == priorityId) {
-                    selected = index;
-                    break;
+        if (!priorityId) return;
+        for (size_t i = 0; i < context->apps.size(); ++i) {
+            if (!context->completed[i] && context->apps[i].id == priorityId) {
+                HBITMAP bmp = PrepareAppIconBitmap(context->apps[i], true);
+                context->completed[i] = true;
+                if (bmp) {
+                    batch.push_back(ReadyIcon{context->apps[i].id, bmp});
+                    FlushIconBatch(context->window, context->generation, batch);
+                    lastFlush = GetTickCount();
                 }
+                InterlockedCompareExchange(&g_PriorityIconAppId, 0, priorityId);
+                return;
             }
         }
-        if (selected == context->apps.size()) {
-            for (size_t index = 0; index < context->apps.size(); ++index) {
-                if (!completed[index]) {
-                    selected = index;
-                    break;
-                }
+    };
+
+    // Pass 1: decode icons already cached on disk (no network blocking)
+    for (size_t i = 0; i < context->apps.size(); ++i) {
+        if (isCancelled()) {
+            DiscardIconBatch(batch);
+            InterlockedDecrement(&g_IconLoaderActiveThreads);
+            PostMessageW(context->window, WM_BACKGROUND_IDLE, 0, 0);
+            return 0;
+        }
+        processPriority();
+        if (context->completed[i]) continue;
+        HBITMAP bmp = PrepareAppIconBitmap(context->apps[i], false);
+        if (bmp) {
+            context->completed[i] = true;
+            batch.push_back(ReadyIcon{context->apps[i].id, bmp});
+            DWORD now = GetTickCount();
+            if (batch.size() >= 16 || (now - lastFlush) >= 80) {
+                FlushIconBatch(context->window, context->generation, batch);
+                lastFlush = now;
             }
         }
-        if (selected == context->apps.size()) break;
-        NotifyIconLoaded(context->window, context->apps[selected]);
-        completed[selected] = true;
-        ++completedCount;
-        if (priorityId == context->apps[selected].id)
-            InterlockedExchange(&g_PriorityIconAppId, 0);
     }
-    InterlockedExchange(&g_IconLoaderRunning, 0);
+    FlushIconBatch(context->window, context->generation, batch);
+    lastFlush = GetTickCount();
+
+    // Pass 2: download & decode remaining icons
+    for (size_t i = 0; i < context->apps.size(); ++i) {
+        if (isCancelled()) {
+            DiscardIconBatch(batch);
+            InterlockedDecrement(&g_IconLoaderActiveThreads);
+            PostMessageW(context->window, WM_BACKGROUND_IDLE, 0, 0);
+            return 0;
+        }
+        processPriority();
+        if (context->completed[i]) continue;
+        HBITMAP bmp = PrepareAppIconBitmap(context->apps[i], true);
+        context->completed[i] = true;
+        if (bmp) {
+            batch.push_back(ReadyIcon{context->apps[i].id, bmp});
+            DWORD now = GetTickCount();
+            if (batch.size() >= 8 || (now - lastFlush) >= 120) {
+                FlushIconBatch(context->window, context->generation, batch);
+                lastFlush = now;
+            }
+        }
+    }
+    FlushIconBatch(context->window, context->generation, batch);
+
+    InterlockedDecrement(&g_IconLoaderActiveThreads);
     PostMessageW(context->window, WM_BACKGROUND_IDLE, 0, 0);
     return 0;
 }
 
 static void StartIconLoader(HWND window) {
-    if (InterlockedExchange(&g_IconLoaderRunning, 1)) return;
-    IconLoadContext* context = new IconLoadContext{window, g_Apps};
+    LONG generation = InterlockedIncrement(&g_IconLoaderGeneration);
+    if (g_Apps.empty()) {
+        UpdateStatusProgress();
+        return;
+    }
+    std::vector<bool> completed(g_Apps.size(), false);
+    bool anyPending = false;
+    for (size_t i = 0; i < g_Apps.size(); ++i) {
+        if (g_AppImageIndex.find(g_Apps[i].id) != g_AppImageIndex.end()) {
+            completed[i] = true;
+        } else {
+            anyPending = true;
+        }
+    }
+    if (!anyPending) {
+        UpdateStatusProgress();
+        return;
+    }
+    IconLoadContext* context = new IconLoadContext{window, generation, g_Apps, std::move(completed)};
+    InterlockedIncrement(&g_IconLoaderActiveThreads);
     HANDLE thread = CreateThread(NULL, 0, IconLoaderThread, context, 0, NULL);
     if (thread) {
         CloseHandle(thread);
         UpdateStatusProgress();
     } else {
         delete context;
-        InterlockedExchange(&g_IconLoaderRunning, 0);
-    }
-}
-
-struct VersionLoadContext {
-    HWND window;
-    std::vector<AppRow> apps;
-    std::map<int, std::wstring> known;
-};
-
-static DWORD WINAPI VersionLoaderThread(LPVOID parameter) {
-    std::unique_ptr<VersionLoadContext> context(static_cast<VersionLoadContext*>(parameter));
-    for (size_t index = 0; index < context->apps.size(); ++index) {
-        const AppRow& app = context->apps[index];
-        if (app.version.empty()) continue;
-        std::map<int, std::wstring>::const_iterator knownIt = context->known.find(app.id);
-        if (knownIt != context->known.end()) continue;
-        PostMessageW(context->window, WM_VERSION_LOADED, 0,
-                     reinterpret_cast<LPARAM>(new AppVersionMessage{app.id, app.version}));
-    }
-    InterlockedExchange(&g_VersionLoaderRunning, 0);
-    PostMessageW(context->window, WM_BACKGROUND_IDLE, 0, 0);
-    return 0;
-}
-
-static void StartVersionLoader(HWND window) {
-    if (InterlockedExchange(&g_VersionLoaderRunning, 1)) return;
-    if (g_Apps.empty()) {
-        InterlockedExchange(&g_VersionLoaderRunning, 0);
-        return;
-    }
-    VersionLoadContext* context = new VersionLoadContext{window, g_Apps, g_AppVersions};
-    HANDLE thread = CreateThread(NULL, 0, VersionLoaderThread, context, 0, NULL);
-    if (thread) {
-        CloseHandle(thread);
+        InterlockedDecrement(&g_IconLoaderActiveThreads);
         UpdateStatusProgress();
-    } else {
-        delete context;
-        InterlockedExchange(&g_VersionLoaderRunning, 0);
     }
 }
 
@@ -1248,11 +1465,20 @@ static HBITMAP ScaleBitmapToSize(Bitmap* Source, UINT Width, UINT Height, Color 
         return NULL;
     }
 
+    bool smallIcon = (Width <= 64 && Height <= 64);
+    UINT chainFactor = smallIcon ? 4 : 2;
+    InterpolationMode interpMode = smallIcon
+        ? InterpolationModeHighQualityBilinear
+        : InterpolationModeHighQualityBicubic;
+    CompositingQuality compQuality = smallIcon
+        ? CompositingQualityHighSpeed
+        : CompositingQualityHighQuality;
+
     std::unique_ptr<Bitmap> Chain;
     Bitmap* Current = Source;
     UINT CurrentWidth = SourceWidth;
     UINT CurrentHeight = SourceHeight;
-    while (CurrentWidth > Width * 2 && CurrentHeight > Height * 2) {
+    while (CurrentWidth > Width * chainFactor && CurrentHeight > Height * chainFactor) {
         UINT NextWidth = CurrentWidth / 2;
         UINT NextHeight = CurrentHeight / 2;
         if (NextWidth < Width) NextWidth = Width;
@@ -1263,9 +1489,9 @@ static HBITMAP ScaleBitmapToSize(Bitmap* Source, UINT Width, UINT Height, Color 
         if (Step->GetLastStatus() != Ok) break;
 
         Graphics StepGraphics(Step.get());
-        StepGraphics.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        StepGraphics.SetInterpolationMode(interpMode);
         StepGraphics.SetPixelOffsetMode(PixelOffsetModeHalf);
-        StepGraphics.SetCompositingQuality(CompositingQualityHighQuality);
+        StepGraphics.SetCompositingQuality(compQuality);
         StepGraphics.DrawImage(Current, 0, 0, (INT)NextWidth, (INT)NextHeight);
 
         Current = Step.get();
@@ -1278,9 +1504,9 @@ static HBITMAP ScaleBitmapToSize(Bitmap* Source, UINT Width, UINT Height, Color 
     if (Scaled.GetLastStatus() != Ok) return NULL;
 
     Graphics Graphics2(&Scaled);
-    Graphics2.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    Graphics2.SetInterpolationMode(interpMode);
     Graphics2.SetPixelOffsetMode(PixelOffsetModeHalf);
-    Graphics2.SetCompositingQuality(CompositingQualityHighQuality);
+    Graphics2.SetCompositingQuality(compQuality);
     Graphics2.DrawImage(Current, 0, 0, (INT)Width, (INT)Height);
 
     if (Scaled.GetLastStatus() != Ok ||
@@ -1372,8 +1598,9 @@ static VOID WINAPI AddListViewRow(HWND ListView, INT Index, const AppRow& app, I
     ListView_SetItemText(ListView, Index, 1, const_cast<PWSTR>(app.version.c_str()));
     std::wstring DescriptionText = ClampDescription(app.description, 512);
     ListView_SetItemText(ListView, Index, 2, const_cast<PWSTR>(DescriptionText.c_str()));
-    if (g_AppListMode == AppListMode_Available || g_AppListMode == AppListMode_SelectedForInstall)
-        ListView_SetCheckState(ListView, Index, IsAppSelected(app.id));
+    if ((g_AppListMode == AppListMode_Available || g_AppListMode == AppListMode_SelectedForInstall) &&
+        IsAppSelected(app.id))
+        ListView_SetCheckState(ListView, Index, TRUE);
 }
 
 static std::wstring SelectedAppRegistryKey(int appId) {
@@ -1498,10 +1725,14 @@ static INT SelectedAppImageIndex(int appId, const AppRow* app) {
 static void PopulateSelectedList() {
     if (!g_ListViewHandle || !g_hAppImageList ||
         g_AppListMode != AppListMode_SelectedForInstall) return;
+    SendMessageW(g_ListViewHandle, WM_SETREDRAW, FALSE, 0);
     g_SyncingChecks = true;
     ListView_DeleteAllItems(g_ListViewHandle);
+    ListView_SetItemCount(g_ListViewHandle, (INT)g_SelectedAppIds.size());
+    g_AppRowIndex.clear();
     for (INT index = 0; index < (INT)g_SelectedAppIds.size(); ++index) {
         int appId = g_SelectedAppIds[index];
+        g_AppRowIndex[appId] = index;
         std::map<int, AppRow>::const_iterator app = g_SelectedAppMetadata.find(appId);
         if (app != g_SelectedAppMetadata.end()) {
             AddListViewRow(g_ListViewHandle, index, app->second,
@@ -1518,26 +1749,9 @@ static void PopulateSelectedList() {
         }
     }
     g_SyncingChecks = false;
+    SendMessageW(g_ListViewHandle, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_ListViewHandle, NULL, FALSE);
     SetSelectedToolbarState();
-}
-
-static void ApplyCachedAppIcons() {
-    for (INT index = 0; index < (INT)g_Apps.size(); ++index) {
-        HBITMAP icon = LoadScaledBitmap(g_Apps[index].iconPath, ScaleDpi(32), ScaleDpi(32));
-        if (!icon) continue;
-        INT imageIndex = ImageList_Add(g_hAppImageList, icon, NULL);
-        DeleteObject(icon);
-        if (imageIndex < 0) continue;
-        LVITEMW item;
-        ZeroMemory(&item, sizeof(item));
-        item.mask = LVIF_PARAM | LVIF_IMAGE;
-        item.iItem = index;
-        if (ListView_GetItem(g_ListViewHandle, &item)) {
-            item.iImage = imageIndex;
-            ListView_SetItem(g_ListViewHandle, &item);
-        }
-    }
 }
 
 static std::wstring ReadRegString(HKEY key, const wchar_t* valueName) {
@@ -1856,6 +2070,9 @@ static VOID WINAPI LeaveInstalledView() {
 
 static VOID WINAPI EnterInstalledView(HWND window) {
     if (g_AppListMode == AppListMode_InstalledInSystem) return;
+    InterlockedIncrement(&g_IconLoaderGeneration);
+    g_AppImageIndex.clear();
+    g_PartialAppsGeneration = 0;
     g_AppListMode = AppListMode_InstalledInSystem;
     g_DetailsVisible = FALSE;
     g_DetailsExpanded = FALSE;
@@ -1872,6 +2089,9 @@ static VOID WINAPI EnterInstalledView(HWND window) {
 
 static VOID WINAPI EnterViaLunaBoxPlaceholder() {
     if (g_AppListMode != AppListMode_Available) LeaveInstalledView();
+    InterlockedIncrement(&g_IconLoaderGeneration);
+    g_AppImageIndex.clear();
+    g_PartialAppsGeneration = 0;
     g_AppListMode = AppListMode_InstalledViaLuna;
     g_DetailsVisible = FALSE;
     g_DetailsExpanded = FALSE;
@@ -1888,6 +2108,9 @@ static VOID WINAPI EnterViaLunaBoxPlaceholder() {
 
 static VOID WINAPI EnterSelectedForInstallPlaceholder() {
     if (g_AppListMode != AppListMode_Available) LeaveInstalledView();
+    InterlockedIncrement(&g_IconLoaderGeneration);
+    g_AppImageIndex.clear();
+    g_PartialAppsGeneration = 0;
     g_AppListMode = AppListMode_SelectedForInstall;
     g_DetailsVisible = FALSE;
     g_DetailsExpanded = FALSE;
@@ -3211,7 +3434,8 @@ static void UpdateInstalledDetails() {
 }
 
 static VOID WINAPI StartAppsLoad(HWND WindowHandle, bool forceRefresh = false) {
-    if (InterlockedExchange(&g_LoadInProgress, 1)) return;
+    LONG generation = InterlockedIncrement(&g_CatalogGeneration);
+    InterlockedIncrement(&g_GeneralAppsLoadCount);
     WCHAR query[256] = L"";
     if (g_EditCtl) {
         GetWindowTextW(g_EditCtl, query, ARRAYSIZE(query));
@@ -3221,20 +3445,22 @@ static VOID WINAPI StartAppsLoad(HWND WindowHandle, bool forceRefresh = false) {
     if (DataSessionEnabled() && !forceRefresh) {
         std::map<std::wstring, std::vector<AppRow>>::const_iterator cached = g_SearchCatalogs.find(key);
         if (cached != g_SearchCatalogs.end()) {
+            int total = (int)cached->second.size();
             PostMessageW(WindowHandle, WM_APPS_LOADED, 0,
-                         reinterpret_cast<LPARAM>(new AppsLoadedMessage{cached->second, true, key, platform}));
+                         reinterpret_cast<LPARAM>(new AppsLoadedMessage{
+                             cached->second, true, key, platform, generation, total}));
             return;
         }
     }
     SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_LOADING_APPS));
-    LoadAppsContext* context = new LoadAppsContext{WindowHandle, key, platform, forceRefresh};
+    LoadAppsContext* context = new LoadAppsContext{WindowHandle, key, platform, forceRefresh, generation};
     HANDLE thread = CreateThread(NULL, 0, LoadAppsThread, context, 0, NULL);
     if (thread) {
         CloseHandle(thread);
         UpdateStatusProgress();
     } else {
         delete context;
-        InterlockedExchange(&g_LoadInProgress, 0);
+        InterlockedDecrement(&g_GeneralAppsLoadCount);
         SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_UNABLE_START_REQUEST));
         UpdateStatusProgress();
     }
@@ -3289,6 +3515,8 @@ static VOID WINAPI UpdateDetails() {
         SelectedIndex = ListView_GetNextItem(g_ListViewHandle, -1, LVNI_FOCUSED);
 
     if (SelectedIndex < 0) {
+        if (!g_DetailsVisible && g_ScreenshotRequestedAppId == 0)
+            return;
         g_ScreenshotRequestedAppId = 0;
         ClearScreenshot();
         g_DetailsExpanded = FALSE;
@@ -3330,8 +3558,6 @@ static VOID WINAPI UpdateDetails() {
                                  (LPARAM)g_DetailsAppIconBitmap);
                 }
                 InterlockedExchange(&g_PriorityIconAppId, app.id);
-                if (g_AppVersions.find(app.id) == g_AppVersions.end())
-                    StartVersionLoader(g_WindowHandle);
                 if (g_ScreenshotRequestedAppId != app.id) {
                     g_ScreenshotRequestedAppId = app.id;
                     g_ScreenshotIndex = 0;
@@ -3627,14 +3853,13 @@ static HWND WINAPI AddStatusBar(HWND WindowHandle) {
 }
 
 static bool StatusBarBusy() {
-    return InterlockedExchangeAdd(&g_LoadInProgress, 0) ||
+    return InterlockedExchangeAdd(&g_GeneralAppsLoadCount, 0) > 0 ||
            InterlockedExchangeAdd(&g_InstalledLoadInProgress, 0) ||
            InterlockedExchangeAdd(&g_InstallInProgress, 0) ||
            InterlockedExchangeAdd(&g_CategoriesLoadCount, 0) > 0 ||
            InterlockedExchangeAdd(&g_CategoryAppsLoadCount, 0) > 0 ||
-           InterlockedExchangeAdd(&g_IconLoaderRunning, 0) ||
+           InterlockedExchangeAdd(&g_IconLoaderActiveThreads, 0) > 0 ||
            InterlockedExchangeAdd(&g_InstalledIconLoaderRunning, 0) ||
-           InterlockedExchangeAdd(&g_VersionLoaderRunning, 0) ||
            InterlockedExchangeAdd(&g_CategoryIconLoaderRunning, 0);
 }
 
@@ -4033,12 +4258,16 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 break;
             }
             g_InstalledApps = std::move(*apps);
+            SendMessageW(g_ListViewHandle, WM_SETREDRAW, FALSE, 0);
             ListView_DeleteAllItems(g_ListViewHandle);
+            ListView_SetItemCount(g_ListViewHandle, (INT)g_InstalledApps.size());
             ImageList_RemoveAll(g_hAppImageList);
             ImageList_AddIcon(g_hAppImageList,
                               LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROGRAMS)));
             for (INT index = 0; index < (INT)g_InstalledApps.size(); ++index)
                 AddInstalledRow(g_ListViewHandle, index, g_InstalledApps[index], 0);
+            SendMessageW(g_ListViewHandle, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(g_ListViewHandle, NULL, FALSE);
             StartInstalledIconLoader(Hwnd);
             if (g_InstalledApps.empty()) {
                 SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_NO_REGISTERED_APPS));
@@ -4083,7 +4312,6 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 }
             }
             DeleteObject(message->bitmap);
-            Reposition(Hwnd);
             break;
         }
 
@@ -4163,15 +4391,68 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             break;
         }
 
+        case WM_APPS_PARTIAL: {
+            std::unique_ptr<AppsLoadedMessage> result(reinterpret_cast<AppsLoadedMessage*>(lParam));
+            if (result->generation != InterlockedExchangeAdd(&g_CatalogGeneration, 0) ||
+                result->platform != ActivePlatformCode() ||
+                g_AppListMode != AppListMode_Available) {
+                break;
+            }
+            LONG selectedCategoryId = InterlockedExchangeAdd(&g_SelectedCategoryId, 0);
+            if ((wParam != 0 && (LONG)wParam != selectedCategoryId) ||
+                (wParam == 0 && selectedCategoryId != 0)) {
+                break;
+            }
+            g_PartialAppsGeneration = result->generation;
+            g_Apps = std::move(result->apps);
+            g_AppRowIndex.clear();
+            g_AppImageIndex.clear();
+            for (size_t index = 0; index < g_Apps.size(); ++index) {
+                if (!g_Apps[index].version.empty())
+                    g_AppVersions[g_Apps[index].id] = g_Apps[index].version;
+                g_AppRowIndex[g_Apps[index].id] = (INT)index;
+            }
+            SendMessageW(g_ListViewHandle, WM_SETREDRAW, FALSE, 0);
+            ListView_DeleteAllItems(g_ListViewHandle);
+            INT reserveCount = result->totalExpected > (INT)g_Apps.size()
+                                   ? result->totalExpected : (INT)g_Apps.size();
+            ListView_SetItemCount(g_ListViewHandle, reserveCount);
+            ImageList_RemoveAll(g_hAppImageList);
+            ImageList_AddIcon(g_hAppImageList,
+                              LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROGRAMS)));
+            g_SyncingChecks = true;
+            for (INT index = 0; index < (INT)g_Apps.size(); ++index) {
+                AddListViewRow(g_ListViewHandle, index, g_Apps[index], 0);
+            }
+            g_SyncingChecks = false;
+            SendMessageW(g_ListViewHandle, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(g_ListViewHandle, NULL, FALSE);
+            StartIconLoader(Hwnd);
+            WCHAR status[256];
+            if (result->totalExpected > (INT)g_Apps.size()) {
+                wsprintfW(status, L"%s (%d / %d)",
+                          wParam != 0 ? l10n::Tr(STR_LOADING_CATEGORY_APPS) : l10n::Tr(STR_LOADING_APPS),
+                          (INT)g_Apps.size(), result->totalExpected);
+            } else {
+                wsprintfW(status, L"%s (%d)",
+                          wParam != 0 ? l10n::Tr(STR_LOADING_CATEGORY_APPS) : l10n::Tr(STR_LOADING_APPS),
+                          (INT)g_Apps.size());
+            }
+            SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)status);
+            break;
+        }
+
         case WM_APPS_LOADED: {
             std::unique_ptr<AppsLoadedMessage> result(reinterpret_cast<AppsLoadedMessage*>(lParam));
             if (wParam != 0) {
                 if (InterlockedExchangeAdd(&g_CategoryAppsLoadCount, 0) > 0)
                     InterlockedDecrement(&g_CategoryAppsLoadCount);
             } else {
-                InterlockedExchange(&g_LoadInProgress, 0);
+                if (InterlockedExchangeAdd(&g_GeneralAppsLoadCount, 0) > 0)
+                    InterlockedDecrement(&g_GeneralAppsLoadCount);
             }
-            if (result->platform != ActivePlatformCode()) {
+            if (result->generation != InterlockedExchangeAdd(&g_CatalogGeneration, 0) ||
+                result->platform != ActivePlatformCode()) {
                 UpdateStatusProgress();
                 break;
             }
@@ -4190,27 +4471,59 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             } else {
                 if (DataSessionEnabled()) g_CategoryCatalogs[(INT)wParam] = result->apps;
             }
-            g_Apps = result->apps;
-            for (size_t index = 0; index < g_Apps.size(); ++index) {
-                std::map<int, std::wstring>::const_iterator vit = g_AppVersions.find(g_Apps[index].id);
-                if (vit != g_AppVersions.end())
-                    g_Apps[index].version = vit->second;
+
+            // Check if we already rendered the first page for this exact generation
+            bool canAppend = (g_PartialAppsGeneration == result->generation &&
+                              !g_Apps.empty() &&
+                              result->apps.size() >= g_Apps.size());
+            if (canAppend) {
+                for (size_t i = 0; i < g_Apps.size(); ++i) {
+                    if (g_Apps[i].id != result->apps[i].id) {
+                        canAppend = false;
+                        break;
+                    }
+                }
             }
-            ListView_DeleteAllItems(g_ListViewHandle);
-            ImageList_RemoveAll(g_hAppImageList);
-            ImageList_AddIcon(g_hAppImageList,
-                              LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROGRAMS)));
-            g_SyncingChecks = true;
-            for (INT index = 0; index < (INT)g_Apps.size(); ++index) {
-                AddListViewRow(g_ListViewHandle, index, g_Apps[index], 0);
+            g_PartialAppsGeneration = 0;
+
+            SendMessageW(g_ListViewHandle, WM_SETREDRAW, FALSE, 0);
+            if (canAppend) {
+                size_t oldCount = g_Apps.size();
+                g_Apps = std::move(result->apps);
+                ListView_SetItemCount(g_ListViewHandle, (INT)g_Apps.size());
+                g_SyncingChecks = true;
+                for (size_t index = oldCount; index < g_Apps.size(); ++index) {
+                    if (!g_Apps[index].version.empty())
+                        g_AppVersions[g_Apps[index].id] = g_Apps[index].version;
+                    g_AppRowIndex[g_Apps[index].id] = (INT)index;
+                    AddListViewRow(g_ListViewHandle, (INT)index, g_Apps[index], 0);
+                }
+                g_SyncingChecks = false;
+            } else {
+                g_Apps = std::move(result->apps);
+                g_AppRowIndex.clear();
+                g_AppImageIndex.clear();
+                for (size_t index = 0; index < g_Apps.size(); ++index) {
+                    if (!g_Apps[index].version.empty())
+                        g_AppVersions[g_Apps[index].id] = g_Apps[index].version;
+                    g_AppRowIndex[g_Apps[index].id] = (INT)index;
+                }
+                ListView_DeleteAllItems(g_ListViewHandle);
+                ListView_SetItemCount(g_ListViewHandle, (INT)g_Apps.size());
+                ImageList_RemoveAll(g_hAppImageList);
+                ImageList_AddIcon(g_hAppImageList,
+                                  LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_PROGRAMS)));
+                g_SyncingChecks = true;
+                for (INT index = 0; index < (INT)g_Apps.size(); ++index) {
+                    AddListViewRow(g_ListViewHandle, index, g_Apps[index], 0);
+                }
+                g_SyncingChecks = false;
             }
-            g_SyncingChecks = false;
+            SendMessageW(g_ListViewHandle, WM_SETREDRAW, TRUE, 0);
             InvalidateRect(g_ListViewHandle, NULL, FALSE);
-            ApplyCachedAppIcons();
             StartIconLoader(Hwnd);
-            StartVersionLoader(Hwnd);
             UpdateStatusProgress();
-            if (result->apps.empty()) {
+            if (g_Apps.empty()) {
                 SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)(result->fromCache
                     ? l10n::Tr(STR_BACKEND_UNAVAILABLE)
                     : l10n::Tr(STR_BACKEND_NO_APPS)));
@@ -4218,10 +4531,11 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 WCHAR status[256];
                 wsprintfW(status, result->fromCache ? l10n::Tr(STR_LOADED_FROM_CACHE)
                                                     : l10n::Tr(STR_LOADED),
-                          (INT)result->apps.size());
+                          (INT)g_Apps.size());
                 SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)status);
             }
-            Reposition(Hwnd);
+            if (!canAppend)
+                Reposition(Hwnd);
             break;
         }
 
@@ -4304,34 +4618,49 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             break;
         }
 
+        case WM_ICONS_BATCH: {
+            std::unique_ptr<IconBatchMessage> batch(reinterpret_cast<IconBatchMessage*>(lParam));
+            bool apply = (batch->generation == InterlockedExchangeAdd(&g_IconLoaderGeneration, 0)) &&
+                         (g_AppListMode == AppListMode_Available ||
+                          g_AppListMode == AppListMode_SelectedForInstall);
+            for (ReadyIcon& entry : batch->icons) {
+                if (!entry.bitmap) continue;
+                if (apply) {
+                    INT imageIndex = ImageList_Add(g_hAppImageList, entry.bitmap, NULL);
+                    if (imageIndex >= 0) {
+                        g_AppImageIndex[entry.appId] = imageIndex;
+                        if (g_AppListMode == AppListMode_SelectedForInstall)
+                            g_SelectedImageIndices[entry.appId] = imageIndex;
+                        std::map<int, INT>::const_iterator rowIt = g_AppRowIndex.find(entry.appId);
+                        if (rowIt != g_AppRowIndex.end()) {
+                            LVITEMW item;
+                            ZeroMemory(&item, sizeof(item));
+                            item.mask = LVIF_IMAGE;
+                            item.iItem = rowIt->second;
+                            item.iImage = imageIndex;
+                            ListView_SetItem(g_ListViewHandle, &item);
+                        }
+                        if (entry.appId == g_ScreenshotRequestedAppId) {
+                            std::map<int, INT>::const_iterator rowIt2 = g_AppRowIndex.find(entry.appId);
+                            if (rowIt2 != g_AppRowIndex.end() && rowIt2->second >= 0 &&
+                                rowIt2->second < (INT)g_Apps.size()) {
+                                if (g_DetailsAppIconBitmap) DeleteObject(g_DetailsAppIconBitmap);
+                                g_DetailsAppIconBitmap = LoadScaledBitmap(
+                                    g_Apps[rowIt2->second].iconPath, ScaleDpi(48), ScaleDpi(48));
+                                if (g_DetailsAppIconBitmap)
+                                    SendMessageW(g_DetailsIcon, STM_SETIMAGE, IMAGE_BITMAP,
+                                                 (LPARAM)g_DetailsAppIconBitmap);
+                            }
+                        }
+                    }
+                }
+                DeleteObject(entry.bitmap);
+            }
+            break;
+        }
+
         case WM_ICON_LOADED: {
             std::unique_ptr<AppRow> app(reinterpret_cast<AppRow*>(lParam));
-            HBITMAP icon = LoadScaledBitmap(app->iconPath, ScaleDpi(32), ScaleDpi(32));
-            if (!icon) break;
-            INT imageIndex = ImageList_Add(g_hAppImageList, icon, NULL);
-            DeleteObject(icon);
-            if (imageIndex < 0) break;
-            if (g_AppListMode == AppListMode_SelectedForInstall)
-                g_SelectedImageIndices[app->id] = imageIndex;
-            for (INT index = 0; index < ListView_GetItemCount(g_ListViewHandle); ++index) {
-                LVITEMW item;
-                ZeroMemory(&item, sizeof(item));
-                item.mask = LVIF_PARAM | LVIF_IMAGE;
-                item.iItem = index;
-                if (ListView_GetItem(g_ListViewHandle, &item) && (int)item.lParam == app->id) {
-                    item.iImage = imageIndex;
-                    ListView_SetItem(g_ListViewHandle, &item);
-                    break;
-                }
-            }
-            if (app->id == g_ScreenshotRequestedAppId) {
-                if (g_DetailsAppIconBitmap) DeleteObject(g_DetailsAppIconBitmap);
-                g_DetailsAppIconBitmap = LoadScaledBitmap(app->iconPath, ScaleDpi(48), ScaleDpi(48));
-                if (g_DetailsAppIconBitmap)
-                    SendMessageW(g_DetailsIcon, STM_SETIMAGE, IMAGE_BITMAP,
-                                 (LPARAM)g_DetailsAppIconBitmap);
-            }
-            Reposition(Hwnd);
             break;
         }
 
@@ -4564,9 +4893,13 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 NMTREEVIEWW* treeNotification = reinterpret_cast<NMTREEVIEWW*>(lParam);
                 HTREEITEM selectedItem = treeNotification->itemNew.hItem;
                 if (selectedItem == g_AvailableRoot) {
-                    InterlockedExchange(&g_SelectedCategoryId, 0);
-                    if (g_AppListMode != AppListMode_Available) LeaveInstalledView();
-                    StartAppsLoad(Hwnd);
+                    LONG prevCat = InterlockedExchange(&g_SelectedCategoryId, 0);
+                    bool modeChanged = (g_AppListMode != AppListMode_Available);
+                    if (modeChanged) LeaveInstalledView();
+                    if (modeChanged || prevCat != 0 ||
+                        (g_Apps.empty() && InterlockedExchangeAdd(&g_GeneralAppsLoadCount, 0) == 0)) {
+                        StartAppsLoad(Hwnd);
+                    }
                 } else if (selectedItem == g_SelectedRoot) {
                     EnterSelectedForInstallPlaceholder();
                 } else if (selectedItem == g_InstalledRoot) {
@@ -4608,11 +4941,16 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 (Notification->code == LVN_ITEMCHANGED ||
                  Notification->code == NM_CLICK ||
                  Notification->code == NM_SETFOCUS)) {
-                if (Notification->code == LVN_ITEMCHANGED && !g_SyncingChecks &&
-                    (g_AppListMode == AppListMode_Available ||
-                     g_AppListMode == AppListMode_SelectedForInstall)) {
+                bool shouldUpdateDetails = (Notification->code != LVN_ITEMCHANGED);
+                if (Notification->code == LVN_ITEMCHANGED && !g_SyncingChecks) {
                     NMLISTVIEW* changed = reinterpret_cast<NMLISTVIEW*>(lParam);
                     if ((changed->uChanged & LVIF_STATE) &&
+                        ((changed->uOldState ^ changed->uNewState) & (LVIS_SELECTED | LVIS_FOCUSED))) {
+                        shouldUpdateDetails = true;
+                    }
+                    if ((g_AppListMode == AppListMode_Available ||
+                         g_AppListMode == AppListMode_SelectedForInstall) &&
+                        (changed->uChanged & LVIF_STATE) &&
                         ((changed->uOldState ^ changed->uNewState) & LVIS_STATEIMAGEMASK)) {
                         LVITEMW item;
                         ZeroMemory(&item, sizeof(item));
@@ -4621,8 +4959,16 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                         if (ListView_GetItem(g_ListViewHandle, &item)) {
                             int appId = (int)item.lParam;
                             const AppRow* app = NULL;
-                            for (const AppRow& candidate : g_Apps)
-                                if (candidate.id == appId) { app = &candidate; break; }
+                            std::map<int, INT>::const_iterator rowIt = g_AppRowIndex.find(appId);
+                            if (rowIt != g_AppRowIndex.end() && rowIt->second >= 0 &&
+                                rowIt->second < (INT)g_Apps.size() &&
+                                g_Apps[rowIt->second].id == appId) {
+                                app = &g_Apps[rowIt->second];
+                            }
+                            if (!app) {
+                                for (const AppRow& candidate : g_Apps)
+                                    if (candidate.id == appId) { app = &candidate; break; }
+                            }
                             if (!app) {
                                 std::map<int, AppRow>::const_iterator cached = g_SelectedAppMetadata.find(appId);
                                 if (cached != g_SelectedAppMetadata.end()) app = &cached->second;
@@ -4636,7 +4982,8 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                         }
                     }
                 }
-                UpdateDetails();
+                if (shouldUpdateDetails)
+                    UpdateDetails();
             }
             break;
         }
@@ -4709,6 +5056,8 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         }
 
         case WM_DESTROY: {
+            InterlockedIncrement(&g_CatalogGeneration);
+            InterlockedIncrement(&g_IconLoaderGeneration);
             if (g_InstallDialog) DestroyWindow(g_InstallDialog);
             PostQuitMessage(0);
             return 0;

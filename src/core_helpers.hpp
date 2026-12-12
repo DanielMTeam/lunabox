@@ -166,8 +166,25 @@ inline bool PageHasNext(const std::wstring& page) {
     return position < page.size() && page[position] != L'n';
 }
 
+inline int PageTotalCount(const std::wstring& page) {
+    int count = JsonInteger(page, L"count");
+    return count > 0 ? count : 0;
+}
+
+inline std::vector<int> BuildRemainingPageOffsets(int totalCount, int pageSize) {
+    std::vector<int> offsets;
+    if (pageSize <= 0 || totalCount <= pageSize) return offsets;
+    int maxPages = 100; // safety cap (10,000 items)
+    for (int offset = pageSize, pages = 0; offset < totalCount && pages < maxPages;
+         offset += pageSize, ++pages) {
+        offsets.push_back(offset);
+    }
+    return offsets;
+}
+
 inline std::vector<AppRow> ParseApps(const std::wstring& json) {
     std::vector<AppRow> apps;
+    apps.reserve(128);
     size_t searchPos = 0;
     while ((searchPos = json.find(L"\"results\"", searchPos)) != std::wstring::npos) {
         size_t arrayOpen = json.find(L'[', searchPos + 9);
@@ -189,7 +206,7 @@ inline std::vector<AppRow> ParseApps(const std::wstring& json) {
             app.manifest = JsonObject(object, L"lunabox_manifest");
             app.screenshotUrls = JsonArrayStrings(object, L"screenshot_urls");
             app.iconUrl = JsonString(object, L"icon_url");
-            if (app.id && !app.name.empty()) apps.push_back(app);
+            if (app.id && !app.name.empty()) apps.push_back(std::move(app));
             position = end + 1;
         }
         searchPos = arrayClose + 1;
