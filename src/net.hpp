@@ -33,4 +33,7 @@ bool HttpsDownload(const std::wstring& url,
                    DownloadProgressCallback onProgress = nullptr,
                    void* userData = nullptr);
 
+// Computes lowercase hex SHA-256 digest of file at |path| using bundled OpenSSL.
+bool FileSha256Hex(const std::wstring& path, std::wstring& hexOut);
+
 } // namespace lunacompanion

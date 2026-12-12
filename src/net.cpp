@@ -11,6 +11,7 @@
 #include <openssl/x509.h>
 #include <openssl/pem.h>
 #include <openssl/crypto.h>
+#include <openssl/sha.h>
 
 #include <cstdlib>
 #include <cstdio>
@@ -767,6 +768,42 @@ bool HttpsDownload(const std::wstring& url, const std::wstring& path,
     std::string normalized = Utf8FromWide(ToHttps(url));
     if (normalized.compare(0, 6, "https:") != 0) return false;
     return HttpsGet(normalized, Utf8FromWide(headers), sink);
+}
+
+bool FileSha256Hex(const std::wstring& path, std::wstring& hexOut) {
+    hexOut.clear();
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    SHA256_CTX ctx;
+    if (!SHA256_Init(&ctx)) {
+        CloseHandle(file);
+        return false;
+    }
+    unsigned char buf[16384];
+    DWORD bytesRead = 0;
+    bool ok = true;
+    while (ReadFile(file, buf, sizeof(buf), &bytesRead, nullptr)) {
+        if (bytesRead == 0) break;
+        if (!SHA256_Update(&ctx, buf, bytesRead)) {
+            ok = false;
+            break;
+        }
+    }
+    CloseHandle(file);
+    if (!ok) return false;
+
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    if (!SHA256_Final(digest, &ctx)) return false;
+
+    static const wchar_t kHexDigits[] = L"0123456789abcdef";
+    hexOut.reserve(SHA256_DIGEST_LENGTH * 2);
+    for (int i = 0; i < SHA256_DIGEST_LENGTH; ++i) {
+        hexOut.push_back(kHexDigits[(digest[i] >> 4) & 0xF]);
+        hexOut.push_back(kHexDigits[digest[i] & 0xF]);
+    }
+    return true;
 }
 
 } // namespace lunacompanion

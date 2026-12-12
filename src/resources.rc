@@ -31,9 +31,22 @@ IDI_SELECTED ICON "res/SelectedForInstall.ico"
 #define LANG_KAZAKH 0x3f
 #endif
 
+#ifndef LUNABOX_VER_MAJOR
+#define LUNABOX_VER_MAJOR 1
+#endif
+#ifndef LUNABOX_VER_MINOR
+#define LUNABOX_VER_MINOR 0
+#endif
+#ifndef LUNABOX_VER_PATCH
+#define LUNABOX_VER_PATCH 0
+#endif
+#ifndef LUNABOX_VER_STR
+#define LUNABOX_VER_STR "1.0.0.0"
+#endif
+
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,0,0,0
-PRODUCTVERSION  1,0,0,0
+FILEVERSION     LUNABOX_VER_MAJOR,LUNABOX_VER_MINOR,LUNABOX_VER_PATCH,0
+PRODUCTVERSION  LUNABOX_VER_MAJOR,LUNABOX_VER_MINOR,LUNABOX_VER_PATCH,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -48,12 +61,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "LunaStore Team"
             VALUE "FileDescription",  "LunaBox - Desktop client for LunaStore"
-            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "FileVersion",      LUNABOX_VER_STR
             VALUE "InternalName",     "lunastore"
             VALUE "LegalCopyright",   "Copyright (C) 2026"
             VALUE "OriginalFilename", "lunastore.exe"
             VALUE "ProductName",      "LunaBox"
-            VALUE "ProductVersion",   "1.0.0.0"
+            VALUE "ProductVersion",   LUNABOX_VER_STR
         END
     END
     BLOCK "VarFileInfo"

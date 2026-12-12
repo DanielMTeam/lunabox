@@ -252,6 +252,36 @@ void TestTranslationsIntegrity() {
     l10n::SetLanguage(L"en");
 }
 
+void TestGitHubReleaseParserAndSha256() {
+    const std::wstring ghRelease =
+        L"{\"tag_name\":\"v1.2.0\",\"name\":\"LunaBox v1.2.0\",\"assets\":["
+        L"{\"name\":\"lunabox.exe.sha256\",\"size\":78,"
+        L"\"browser_download_url\":\"https://github.com/DanielMTeam/lunabox/releases/download/v1.2.0/lunabox.exe.sha256\"},"
+        L"{\"name\":\"lunabox.exe\",\"size\":10894562,"
+        L"\"browser_download_url\":\"https://github.com/DanielMTeam/lunabox/releases/download/v1.2.0/lunabox.exe\"}"
+        L"]}";
+    ReleaseInfo rel;
+    EXPECT(ParseGitHubRelease(ghRelease, rel));
+    EXPECT(rel.tagName == L"v1.2.0");
+    EXPECT(rel.assetSize == 10894562);
+    EXPECT(rel.downloadUrl == L"https://github.com/DanielMTeam/lunabox/releases/download/v1.2.0/lunabox.exe");
+    EXPECT(rel.sha256Url == L"https://github.com/DanielMTeam/lunabox/releases/download/v1.2.0/lunabox.exe.sha256");
+    EXPECT(CompareVersions(rel.tagName, L"1.0.0") > 0);
+    EXPECT(CompareVersions(rel.tagName, L"1.2.0") == 0);
+    EXPECT(CompareVersions(rel.tagName, L"1.3.0") < 0);
+
+    // Release without any .exe asset must return false
+    ReleaseInfo emptyRel;
+    EXPECT(!ParseGitHubRelease(L"{\"tag_name\":\"v1.2.0\",\"assets\":[]}", emptyRel));
+
+    // SHA-256 token extraction from standard sha256sum output
+    const std::wstring shaLine =
+        L"  A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90  lunabox.exe\n";
+    EXPECT(ExtractSha256Token(shaLine) ==
+           L"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90");
+    EXPECT(ExtractSha256Token(L"short123").empty());
+}
+
 } // namespace
 
 int main() {
@@ -260,6 +290,7 @@ int main() {
     TestSafeArchivePathAndZipResolver();
     TestVersionsAndFormatters();
     TestTranslationsIntegrity();
+    TestGitHubReleaseParserAndSha256();
 
     std::printf("LunaBox unit tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

@@ -31,6 +31,14 @@ struct ZipFileEntry {
     unsigned long long uncompressedSize;
 };
 
+struct ReleaseInfo {
+    std::wstring tagName;
+    std::wstring downloadUrl;
+    std::wstring sha256Url;
+    long long assetSize;
+    ReleaseInfo() : assetSize(-1) {}
+};
+
 inline bool EqualsIgnoreCase(const std::wstring& a, const std::wstring& b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -391,4 +399,63 @@ inline std::wstring FormatEtaSeconds(unsigned long long seconds) {
     else
         std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"%02llu:%02llu", minutes, secs);
     return buf;
+}
+
+inline std::wstring ExtractSha256Token(const std::wstring& text) {
+    std::wstring hex;
+    size_t i = SkipJsonWhitespace(text, 0);
+    while (i < text.size() && hex.size() < 64) {
+        wchar_t c = text[i];
+        bool isHex = (c >= L'0' && c <= L'9') ||
+                     (c >= L'a' && c <= L'f') ||
+                     (c >= L'A' && c <= L'F');
+        if (!isHex) break;
+        hex.push_back(static_cast<wchar_t>(std::towlower(c)));
+        ++i;
+    }
+    return hex.size() == 64 ? hex : L"";
+}
+
+inline bool ParseGitHubRelease(const std::wstring& json, ReleaseInfo& out) {
+    out = ReleaseInfo();
+    out.tagName = JsonString(json, L"tag_name");
+    if (out.tagName.empty()) return false;
+
+    size_t assetsPos = json.find(L"\"assets\"");
+    if (assetsPos == std::wstring::npos) return false;
+    size_t arrayOpen = json.find(L'[', assetsPos + 8);
+    if (arrayOpen == std::wstring::npos) return false;
+    size_t arrayClose = MatchJsonBrace(json, arrayOpen);
+    if (arrayClose == std::wstring::npos) return false;
+
+    std::wstring fallbackExeUrl;
+    long long fallbackExeSize = -1;
+    size_t position = arrayOpen + 1;
+    while (position < arrayClose) {
+        size_t begin = json.find(L'{', position);
+        if (begin == std::wstring::npos || begin >= arrayClose) break;
+        size_t end = MatchJsonBrace(json, begin);
+        if (end == std::wstring::npos || end > arrayClose) break;
+        std::wstring asset = json.substr(begin, end - begin + 1);
+        std::wstring name = JsonString(asset, L"name");
+        std::wstring url = JsonString(asset, L"browser_download_url");
+        int size = JsonInteger(asset, L"size");
+        if (!name.empty() && !url.empty()) {
+            if (EqualsIgnoreCase(name, L"lunabox.exe")) {
+                out.downloadUrl = url;
+                out.assetSize = size > 0 ? size : -1;
+            } else if (EqualsIgnoreCase(name, L"lunabox.exe.sha256")) {
+                out.sha256Url = url;
+            } else if (fallbackExeUrl.empty() && EndsWithNoCase(name, L".exe")) {
+                fallbackExeUrl = url;
+                fallbackExeSize = size > 0 ? size : -1;
+            }
+        }
+        position = end + 1;
+    }
+    if (out.downloadUrl.empty()) {
+        out.downloadUrl = fallbackExeUrl;
+        out.assetSize = fallbackExeSize;
+    }
+    return !out.downloadUrl.empty();
 }

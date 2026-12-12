@@ -76,9 +76,9 @@ DWORD g_update_done_ticks = 0;
 bool g_update_finish_pending = false;
 
 constexpr UINT_PTR UPDATE_TIMER_ID = 1;
-constexpr UINT UPDATE_TIMER_TICK_MS = 200;
-constexpr int UPDATE_PROGRESS_MAX = 49;
-constexpr DWORD UPDATE_HOLD_MS = 10000;
+constexpr UINT UPDATE_TIMER_TICK_MS = 100;
+constexpr int UPDATE_PROGRESS_MAX = 85;
+constexpr DWORD UPDATE_HOLD_MS = 600;
 
 constexpr int UPDATE_ICON_SIZE = 44;
 constexpr int UPDATE_ICON_LEFT = 24;
@@ -142,6 +142,8 @@ LRESULT CALLBACK update_window_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     switch (msg) {
         case WM_UPDATE_DONE:
             g_update_result = (wParam != 0);
+            if (g_update_result && g_update_progress)
+                SendMessageW(g_update_progress, PBM_SETPOS, 100, 0);
             g_update_finish_pending = true;
             g_update_done_ticks = GetTickCount();
             try_close_update_window(hwnd);
@@ -176,8 +178,16 @@ DWORD WINAPI update_thread_proc(LPVOID param) noexcept {
 
     wchar_t self_path[MAX_PATH];
     DWORD self_len = GetModuleFileNameW(nullptr, self_path, MAX_PATH);
-    bool copied = (self_len > 0 && self_len < MAX_PATH) &&
-                  CopyFileW(self_path, ctx->targetPath.c_str(), FALSE);
+    bool copied = false;
+    if (self_len > 0 && self_len < MAX_PATH) {
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            if (CopyFileW(self_path, ctx->targetPath.c_str(), FALSE)) {
+                copied = true;
+                break;
+            }
+            Sleep(200);
+        }
+    }
 
     PostMessageW(g_update_window, WM_UPDATE_DONE, copied ? 1 : 0, 0);
     return 0;
@@ -298,7 +308,11 @@ int run_finisher_mode(const std::wstring& cleanupPath) noexcept {
 
     if (!cleaning_self) {
         kill_process_by_image_path(cleanupPath);
-        DeleteFileW(cleanupPath.c_str());
+        for (int attempt = 0; attempt < 15; ++attempt) {
+            if (DeleteFileW(cleanupPath.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND)
+                break;
+            Sleep(150);
+        }
     }
 
     MessageBoxW(nullptr, l10n::Tr(STR_UPDATE_FINISHED), l10n::Tr(STR_TITLE),

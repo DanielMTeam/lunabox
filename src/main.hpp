@@ -12,6 +12,7 @@ constexpr int PROGRESS_MARQUEE_SPEED = 30;
 
 #define API_URL L"https://api.lunastore.app"
 #define APP_URL L"https://lunastore.app"
+#define UPDATE_RELEASES_URL L"https://api.github.com/repos/DanielMTeam/lunabox/releases/latest"
 #define WM_APPS_LOADED (WM_APP + 1)
 #define WM_SCREENSHOT_LOADED (WM_APP + 2)
 #define WM_ICON_LOADED (WM_APP + 3)
@@ -26,6 +27,8 @@ constexpr int PROGRESS_MARQUEE_SPEED = 30;
 #define WM_INSTALL_COMPLETE (WM_APP + 12)
 #define WM_BACKGROUND_IDLE (WM_APP + 13)
 #define WM_INSTALL_PROGRESS (WM_APP + 14)
+#define WM_SELF_UPDATE_CHECKED (WM_APP + 15)
+#define WM_SELF_UPDATE_READY (WM_APP + 16)
 // #define RUNABOX_SOUND // Easter egg disabled sadly:3
 
 void InitializeDpi() noexcept;

@@ -99,6 +99,7 @@ static volatile LONG g_InstalledLoadInProgress = 0;
 static volatile LONG g_InstalledIconLoaderRunning = 0;
 static volatile LONG g_InstallInProgress = 0;
 static volatile LONG g_InstallCancelRequested = 0;
+static volatile LONG g_SelfUpdateCheckRunning = 0;
 static bool g_StatusProgressDeterminate = false;
 
 static int g_ToolbarInstallIcon = 0,
@@ -2932,6 +2933,169 @@ static void StartSelectedAppsInstall(HWND window) {
     }
 }
 
+// ======================== Self-Updater ========================
+
+static std::wstring CurrentClientVersion() {
+    wchar_t path[MAX_PATH];
+    if (!GetModuleFileNameW(NULL, path, MAX_PATH)) return L"1.0.0";
+    DWORD dummy = 0;
+    DWORD size = GetFileVersionInfoSizeW(path, &dummy);
+    if (!size) return L"1.0.0";
+    std::vector<BYTE> data(size);
+    if (!GetFileVersionInfoW(path, 0, size, data.data())) return L"1.0.0";
+    VS_FIXEDFILEINFO* version = NULL;
+    UINT length = 0;
+    if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&version), &length))
+        return L"1.0.0";
+    if (!version || version->dwSignature != 0xfeef04bd) return L"1.0.0";
+    wchar_t text[64];
+    wsprintfW(text, L"%u.%u.%u", HIWORD(version->dwFileVersionMS),
+              LOWORD(version->dwFileVersionMS), HIWORD(version->dwFileVersionLS));
+    return text;
+}
+
+struct SelfUpdateCheckContext {
+    HWND window;
+    bool manual;
+};
+
+struct SelfUpdateCheckResult {
+    bool manual;
+    bool ok;
+    bool hasUpdate;
+    std::wstring currentVersion;
+    ReleaseInfo release;
+};
+
+static DWORD WINAPI SelfUpdateCheckThread(LPVOID parameter) {
+    std::unique_ptr<SelfUpdateCheckContext> context(static_cast<SelfUpdateCheckContext*>(parameter));
+    if (!context->manual) Sleep(1500);
+
+    std::wstring currentVer = CurrentClientVersion();
+    std::wstring headers = L"User-Agent: LunaBox/" + currentVer + L"\r\n"
+                           L"Accept: application/vnd.github+json\r\n";
+    std::wstring body;
+    SelfUpdateCheckResult* result = new SelfUpdateCheckResult();
+    result->manual = context->manual;
+    result->ok = false;
+    result->hasUpdate = false;
+    result->currentVersion = currentVer;
+
+    if (lunacompanion::HttpsFetch(UPDATE_RELEASES_URL, headers, body) && !body.empty()) {
+        ReleaseInfo rel;
+        if (ParseGitHubRelease(body, rel)) {
+            result->ok = true;
+            result->release = rel;
+            result->hasUpdate = CompareVersions(rel.tagName, currentVer) > 0;
+        }
+    }
+
+    InterlockedExchange(&g_SelfUpdateCheckRunning, 0);
+    PostMessageW(context->window, WM_SELF_UPDATE_CHECKED, 0, reinterpret_cast<LPARAM>(result));
+    return 0;
+}
+
+static void StartSelfUpdateCheck(HWND window, bool manual) {
+    if (InterlockedExchange(&g_SelfUpdateCheckRunning, 1)) return;
+    SelfUpdateCheckContext* ctx = new SelfUpdateCheckContext{window, manual};
+    HANDLE thread = CreateThread(NULL, 0, SelfUpdateCheckThread, ctx, 0, NULL);
+    if (thread) {
+        CloseHandle(thread);
+    } else {
+        delete ctx;
+        InterlockedExchange(&g_SelfUpdateCheckRunning, 0);
+    }
+}
+
+struct SelfUpdateDownloadContext {
+    HWND window;
+    ReleaseInfo release;
+};
+
+static DWORD WINAPI SelfUpdateDownloadThread(LPVOID parameter) {
+    std::unique_ptr<SelfUpdateDownloadContext> context(static_cast<SelfUpdateDownloadContext*>(parameter));
+    std::wstring label = L"LunaBox " + context->release.tagName;
+    std::wstring currentVer = CurrentClientVersion();
+    std::wstring headers = L"User-Agent: LunaBox/" + currentVer + L"\r\n";
+
+    wchar_t temp[MAX_PATH] = L"";
+    DWORD tempLen = GetTempPathW(ARRAYSIZE(temp), temp);
+    if (!tempLen || tempLen >= ARRAYSIZE(temp)) {
+        PostInstallStage(context->window, 1, 1, label, l10n::Tr(STR_STAGE_FAILED),
+                         label + L": " + l10n::Tr(STR_FAILTMPFIND), true);
+        InterlockedExchange(&g_InstallInProgress, 0);
+        PostMessageW(context->window, WM_INSTALL_COMPLETE, 0, 0);
+        return 0;
+    }
+
+    std::wstring dir = std::wstring(temp) + L"LunaBox";
+    CreateDirectories(dir);
+    std::wstring updatePath = dir + L"\\lunabox_update.exe";
+    DeleteFileW(updatePath.c_str());
+
+    PostInstallStage(context->window, 1, 1, label, l10n::Tr(STR_STAGE_DOWNLOADING),
+                     label + L": " + l10n::Tr(STR_STAGE_DOWNLOADING));
+    DWORD now = GetTickCount();
+    InstallDownloadTracker tracker{context->window, 1, 1, label, 0, 0, now, now, 0.0, false};
+    bool downloaded = lunacompanion::HttpsDownload(context->release.downloadUrl, updatePath, headers,
+                                                   InstallDownloadCallback, &tracker);
+    bool cancelled = InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0;
+    if (!downloaded || cancelled) {
+        DeleteFileW(updatePath.c_str());
+        std::wstring status = cancelled ? l10n::Tr(STR_STAGE_CANCELLED) : l10n::Tr(STR_STAGE_FAILED);
+        PostInstallStage(context->window, 1, 1, label, status, label + L": " + status, true);
+        InterlockedExchange(&g_InstallInProgress, 0);
+        PostMessageW(context->window, WM_INSTALL_COMPLETE, 0, 0);
+        return 0;
+    }
+
+    PostInstallStage(context->window, 1, 1, label, l10n::Tr(STR_STAGE_VERIFYING),
+                     label + L": " + l10n::Tr(STR_STAGE_VERIFYING));
+    bool verified = (DownloadedExtension(updatePath) == L".exe");
+    if (verified && !context->release.sha256Url.empty()) {
+        std::wstring shaText;
+        if (lunacompanion::HttpsFetch(context->release.sha256Url, headers, shaText)) {
+            std::wstring expectedHex = ExtractSha256Token(shaText);
+            std::wstring actualHex;
+            if (!expectedHex.empty()) {
+                verified = lunacompanion::FileSha256Hex(updatePath, actualHex) &&
+                           EqualsIgnoreCase(expectedHex, actualHex);
+            }
+        }
+    }
+
+    if (!verified) {
+        DeleteFileW(updatePath.c_str());
+        PostInstallStage(context->window, 1, 1, label, l10n::Tr(STR_STAGE_FAILED),
+                         l10n::Tr(STR_UPDATE_VERIFY_FAILED), true);
+        InterlockedExchange(&g_InstallInProgress, 0);
+        PostMessageW(context->window, WM_INSTALL_COMPLETE, 0, 0);
+        return 0;
+    }
+
+    PostInstallStage(context->window, 1, 1, label, l10n::Tr(STR_STAGE_APPLYING_UPDATE),
+                     label + L": " + l10n::Tr(STR_STAGE_APPLYING_UPDATE));
+    InterlockedExchange(&g_InstallInProgress, 0);
+    PostMessageW(context->window, WM_SELF_UPDATE_READY, 0,
+                 reinterpret_cast<LPARAM>(new std::wstring(updatePath)));
+    return 0;
+}
+
+static void StartSelfUpdateDownload(HWND window, const ReleaseInfo& release) {
+    if (InterlockedExchange(&g_InstallInProgress, 1)) return;
+    InterlockedExchange(&g_InstallCancelRequested, 0);
+    ShowInstallProgressWindow(window, true);
+    SelfUpdateDownloadContext* ctx = new SelfUpdateDownloadContext{window, release};
+    HANDLE thread = CreateThread(NULL, 0, SelfUpdateDownloadThread, ctx, 0, NULL);
+    if (thread) {
+        CloseHandle(thread);
+        UpdateStatusProgress();
+    } else {
+        delete ctx;
+        InterlockedExchange(&g_InstallInProgress, 0);
+    }
+}
+
 static void UpdateInstalledDetails() {
     const InstalledApp* app = SelectedInstalledApp();
     if (!app) {
@@ -3337,6 +3501,8 @@ static VOID WINAPI AddMenuBar(HWND WindowHandle) {
     AppendMenuW(ViewMenu, MF_STRING, BUTTON_STATUSBAR, l10n::Tr(STR_STATUSBAR));
     CheckMenuItem(ViewMenu, BUTTON_STATUSBAR, MF_BYCOMMAND | MF_CHECKED);
 
+    AppendMenuW(HelpMenu, MF_STRING, BUTTON_CHECK_UPDATES, l10n::Tr(STR_CHECK_UPDATES));
+    AppendMenuW(HelpMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(HelpMenu, MF_STRING, BUTTON_ABOUT, l10n::Tr(STR_ABOUT));
 
     AppendMenuW(MenuBar, MF_POPUP, (UINT_PTR)FileMenu, l10n::Tr(STR_FILE));
@@ -3489,6 +3655,7 @@ static VOID WINAPI GuiAddElements(HWND WindowHandle) {
     SendMessageW(g_StatusHandle, WM_SETFONT, (WPARAM)UiFont, TRUE);
     StartAppsLoad(WindowHandle);
     StartCategoriesLoad(WindowHandle, false);
+    StartSelfUpdateCheck(WindowHandle, false);
 }
 
 static VOID WINAPI Reposition(HWND WindowHandle) {
@@ -3680,6 +3847,7 @@ VOID WINAPI UpdateUILanguage() {
         ModifyMenuW(g_ViewMenu, BUTTON_STATUSBAR, MF_BYCOMMAND | MF_STRING, BUTTON_STATUSBAR, l10n::Tr(STR_STATUSBAR));
     }
     if (g_HelpMenu) {
+        ModifyMenuW(g_HelpMenu, BUTTON_CHECK_UPDATES, MF_BYCOMMAND | MF_STRING, BUTTON_CHECK_UPDATES, l10n::Tr(STR_CHECK_UPDATES));
         ModifyMenuW(g_HelpMenu, BUTTON_ABOUT, MF_BYCOMMAND | MF_STRING, BUTTON_ABOUT, l10n::Tr(STR_ABOUT));
     }
     HMENU menuBar = GetMenu(g_WindowHandle);
@@ -3867,6 +4035,53 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 SetSelectedToolbarState();
             }
             UpdateStatusProgress();
+            break;
+        }
+
+        case WM_SELF_UPDATE_CHECKED: {
+            std::unique_ptr<SelfUpdateCheckResult> result(reinterpret_cast<SelfUpdateCheckResult*>(lParam));
+            if (result->ok && result->hasUpdate) {
+                WCHAR prompt[512];
+                std::wstring currentLabel = L"v" + result->currentVersion;
+                wsprintfW(prompt, l10n::Tr(STR_UPDATE_AVAILABLE_PROMPT),
+                          result->release.tagName.c_str(), currentLabel.c_str());
+                if (MessageBoxW(Hwnd, prompt, l10n::Tr(STR_TITLE),
+                                MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                    StartSelfUpdateDownload(Hwnd, result->release);
+                }
+            } else if (result->manual) {
+                if (result->ok) {
+                    WCHAR msg[256];
+                    std::wstring currentLabel = L"v" + result->currentVersion;
+                    wsprintfW(msg, l10n::Tr(STR_UPDATE_UP_TO_DATE), currentLabel.c_str());
+                    MessageBoxW(Hwnd, msg, l10n::Tr(STR_TITLE), MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(Hwnd, l10n::Tr(STR_UPDATE_CHECK_FAILED), l10n::Tr(STR_TITLE),
+                                MB_OK | MB_ICONWARNING);
+                }
+            }
+            break;
+        }
+
+        case WM_SELF_UPDATE_READY: {
+            std::unique_ptr<std::wstring> updatePath(reinterpret_cast<std::wstring*>(lParam));
+            wchar_t currentExe[MAX_PATH] = L"";
+            if (GetModuleFileNameW(NULL, currentExe, MAX_PATH) && !updatePath->empty()) {
+                std::wstring cmdline = L"\"" + *updatePath + L"\" --updateme \"" +
+                                       std::wstring(currentExe) + L"\"";
+                STARTUPINFOW si = {};
+                si.cb = sizeof(si);
+                PROCESS_INFORMATION pi = {};
+                if (CreateProcessW(updatePath->c_str(), &cmdline[0], NULL, NULL, FALSE, 0,
+                                   NULL, NULL, &si, &pi)) {
+                    if (pi.hProcess) CloseHandle(pi.hProcess);
+                    if (pi.hThread) CloseHandle(pi.hThread);
+                    DestroyWindow(Hwnd);
+                    break;
+                }
+            }
+            MessageBoxW(Hwnd, l10n::Tr(STR_UPDATE_FAILED), l10n::Tr(STR_TITLE),
+                        MB_OK | MB_ICONERROR);
             break;
         }
 
@@ -4218,6 +4433,11 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
                 case BUTTON_EXIT: {
                     DestroyWindow(Hwnd);
+                    break;
+                }
+
+                case BUTTON_CHECK_UPDATES: {
+                    StartSelfUpdateCheck(Hwnd, true);
                     break;
                 }
 
