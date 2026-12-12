@@ -59,6 +59,51 @@ int ScaleDpi(int value) noexcept {
 
 std::wstring g_ContentLanguage = L"en";
 int g_CacheMode = CACHE_MEDIA;
+std::wstring g_PlatformPreference = L"auto";
+
+std::wstring DetectedPlatformCode() {
+    static std::wstring cached;
+    if (!cached.empty()) return cached;
+
+    DWORD major = 5;
+    DWORD minor = 1;
+    bool detected = false;
+
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll) {
+        typedef LONG (WINAPI *RtlGetVersionFn)(OSVERSIONINFOW*);
+        RtlGetVersionFn rtlGetVersion =
+            reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
+        if (rtlGetVersion) {
+            OSVERSIONINFOW vi;
+            ZeroMemory(&vi, sizeof(vi));
+            vi.dwOSVersionInfoSize = sizeof(vi);
+            if (rtlGetVersion(&vi) == 0) {
+                major = vi.dwMajorVersion;
+                minor = vi.dwMinorVersion;
+                detected = true;
+            }
+        }
+    }
+    if (!detected) {
+        OSVERSIONINFOW vi;
+        ZeroMemory(&vi, sizeof(vi));
+        vi.dwOSVersionInfoSize = sizeof(vi);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        if (GetVersionExW(&vi)) {
+            major = vi.dwMajorVersion;
+            minor = vi.dwMinorVersion;
+        }
+#pragma GCC diagnostic pop
+    }
+    cached = PlatformCodeForWindowsVersion(major, minor);
+    return cached;
+}
+
+std::wstring ActivePlatformCode() {
+    return ResolveActivePlatformCode(g_PlatformPreference, DetectedPlatformCode());
+}
 
 
 HFONT WINAPI CreateUIFont(INT Height);
@@ -125,6 +170,7 @@ static volatile LONG g_CategoriesLoadCount = 0;
 static volatile LONG g_CategoryAppsLoadCount = 0;
 static bool g_StatusProgressActive = false;
 static bool g_SyncingChecks = false;
+static bool g_RebuildingCategoriesTree = false;
 static bool g_SystemWideMode = false;
 static HBITMAP g_ScreenshotBitmap = NULL;
 static HBITMAP g_DetailsAppIconBitmap = NULL;
@@ -474,6 +520,7 @@ struct AppsLoadedMessage {
     std::vector<AppRow> apps;
     bool fromCache;
     std::wstring query;
+    std::wstring platform;
 };
 
 struct AppVersionMessage {
@@ -496,6 +543,12 @@ static std::vector<int> g_SelectedAppIds;
 static std::map<int, AppRow> g_SelectedAppMetadata;
 static std::map<int, INT> g_SelectedImageIndices;
 
+void ClearSessionCatalogs() {
+    g_SearchCatalogs.clear();
+    g_CategoryCatalogs.clear();
+    g_CategoriesLoaded = false;
+}
+
 static bool IsAppSelected(int appId) {
     return std::find(g_SelectedAppIds.begin(), g_SelectedAppIds.end(), appId) !=
            g_SelectedAppIds.end();
@@ -507,9 +560,10 @@ static void ClearCatalogCache();
 static bool ReadFileText(const std::wstring& path, std::wstring& text);
 static bool WriteFileText(const std::wstring& path, const std::wstring& text);
 
-static std::wstring GeneralAppsCachePath(const std::wstring& query) {
+static std::wstring GeneralAppsCachePath(const std::wstring& query, const std::wstring& platform) {
+    std::wstring cacheKey = (platform.empty() ? std::wstring(L"all") : platform) + L"\n" + query;
     unsigned long hash = 2166136261u;
-    for (wchar_t character : query) {
+    for (wchar_t character : cacheKey) {
         hash ^= (unsigned long)character;
         hash *= 16777619u;
     }
@@ -521,12 +575,13 @@ static std::wstring GeneralAppsCachePath(const std::wstring& query) {
     return appsPath.substr(0, slash + 1) + filename;
 }
 
-static std::wstring CategoryAppsCachePath(int categoryId) {
+static std::wstring CategoryAppsCachePath(int categoryId, const std::wstring& platform) {
     std::wstring appsPath = CachePath();
     size_t slash = appsPath.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return L"";
-    wchar_t filename[64];
-    wsprintfW(filename, L"category_apps_v3_%d.json", categoryId);
+    std::wstring platTag = platform.empty() ? L"all" : platform;
+    wchar_t filename[96];
+    wsprintfW(filename, L"category_apps_v3_%s_%d.json", platTag.c_str(), categoryId);
     return appsPath.substr(0, slash + 1) + filename;
 }
 
@@ -962,11 +1017,15 @@ static void StartCategoryIconLoader(HWND window, const std::vector<CategoryRow>&
 struct CategoryAppsLoadContext {
     HWND window;
     int categoryId;
+    std::wstring platform;
+    bool forceRefresh;
 };
 
-static bool FetchAllCategoryPages(int categoryId, std::wstring& response) {
+static bool FetchAllCategoryPages(int categoryId, const std::wstring& platform, std::wstring& response) {
     std::wstring baseUrl = std::wstring(API_URL) + L"/v3/categories/" +
                            std::to_wstring(categoryId) + L"/apps/";
+    if (!platform.empty())
+        baseUrl += L"?platform=" + platform;
     return FetchAllPages(baseUrl, response);
 }
 
@@ -975,36 +1034,38 @@ static DWORD WINAPI CategoryAppsLoadThread(LPVOID parameter) {
     std::vector<AppRow> apps;
     std::wstring response;
     bool fromCache = false;
-    std::wstring cachePath = DataDiskEnabled() ? CategoryAppsCachePath(context->categoryId) : L"";
-    if (DataDiskEnabled() && CacheFileValid(cachePath, DataTtlSeconds()) &&
+    std::wstring cachePath = DataDiskEnabled() ? CategoryAppsCachePath(context->categoryId, context->platform) : L"";
+    if (DataDiskEnabled() && !context->forceRefresh &&
+        CacheFileValid(cachePath, DataTtlSeconds()) &&
         ReadFileText(cachePath, response) && !response.empty()) {
         fromCache = true;
-    } else if (FetchAllCategoryPages(context->categoryId, response) && !response.empty()) {
+    } else if (FetchAllCategoryPages(context->categoryId, context->platform, response) && !response.empty()) {
         if (DataDiskEnabled()) WriteFileText(cachePath, response);
-    } else if (DataDiskEnabled()) {
+    } else if (DataDiskEnabled() && !context->forceRefresh) {
         fromCache = ReadFileText(cachePath, response) && !response.empty();
     }
     if (!response.empty())
         apps = ParseApps(response);
     for (AppRow& app : apps) app.iconPath = IconPath(app.id);
     PostMessageW(context->window, WM_APPS_LOADED, (WPARAM)context->categoryId,
-                 reinterpret_cast<LPARAM>(new AppsLoadedMessage{apps, fromCache, L""}));
+                 reinterpret_cast<LPARAM>(new AppsLoadedMessage{apps, fromCache, L"", context->platform}));
     return 0;
 }
 
-static void StartCategoryAppsLoad(HWND window, int categoryId) {
+static void StartCategoryAppsLoad(HWND window, int categoryId, bool forceRefresh = false) {
     InterlockedIncrement(&g_CategoryAppsLoadCount);
     UpdateStatusProgress();
     SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_LOADING_CATEGORY_APPS));
-    if (DataSessionEnabled()) {
+    std::wstring platform = ActivePlatformCode();
+    if (DataSessionEnabled() && !forceRefresh) {
         std::map<int, std::vector<AppRow>>::const_iterator cached = g_CategoryCatalogs.find(categoryId);
         if (cached != g_CategoryCatalogs.end()) {
             PostMessageW(window, WM_APPS_LOADED, (WPARAM)categoryId,
-                         reinterpret_cast<LPARAM>(new AppsLoadedMessage{cached->second, true, L""}));
+                         reinterpret_cast<LPARAM>(new AppsLoadedMessage{cached->second, true, L"", platform}));
             return;
         }
     }
-    CategoryAppsLoadContext* context = new CategoryAppsLoadContext{window, categoryId};
+    CategoryAppsLoadContext* context = new CategoryAppsLoadContext{window, categoryId, platform, forceRefresh};
     HANDLE thread = CreateThread(NULL, 0, CategoryAppsLoadThread, context, 0, NULL);
     if (thread) CloseHandle(thread);
     else {
@@ -1017,14 +1078,21 @@ static void StartCategoryAppsLoad(HWND window, int categoryId) {
 struct LoadAppsContext {
     HWND window;
     std::wstring query;
+    std::wstring platform;
     bool forceRefresh;
 };
 
-static bool FetchAllSearchPages(const std::wstring& escapedQuery, std::wstring& response) {
+static bool FetchAllSearchPages(const std::wstring& escapedQuery, const std::wstring& platform, std::wstring& response) {
     std::wstring baseUrl = std::wstring(API_URL) + L"/v3/apps/";
+    bool hasQuery = false;
     if (!escapedQuery.empty() && escapedQuery != L"*" && escapedQuery != L"%2A" &&
         escapedQuery != L"%2a") {
         baseUrl += L"?q=" + escapedQuery;
+        hasQuery = true;
+    }
+    if (!platform.empty()) {
+        baseUrl += hasQuery ? L"&platform=" : L"?platform=";
+        baseUrl += platform;
     }
     return FetchAllPages(baseUrl, response);
 }
@@ -1040,11 +1108,11 @@ static DWORD WINAPI LoadAppsThread(LPVOID parameter) {
     }
     std::wstring response;
     bool fromCache = false;
-    std::wstring cachePath = DataDiskEnabled() ? GeneralAppsCachePath(context->query) : L"";
+    std::wstring cachePath = DataDiskEnabled() ? GeneralAppsCachePath(context->query, context->platform) : L"";
     if (DataDiskEnabled() && !context->forceRefresh &&
         CacheFileValid(cachePath, DataTtlSeconds()) && ReadFileText(cachePath, response)) {
         fromCache = true;
-    } else if (FetchAllSearchPages(escapedQuery, response)) {
+    } else if (FetchAllSearchPages(escapedQuery, context->platform, response)) {
         if (DataDiskEnabled()) WriteFileText(cachePath, response);
     } else if (DataDiskEnabled() && !context->forceRefresh) {
         fromCache = ReadFileText(cachePath, response);
@@ -1054,7 +1122,7 @@ static DWORD WINAPI LoadAppsThread(LPVOID parameter) {
         apps = ParseApps(response);
     for (AppRow& app : apps) app.iconPath = IconPath(app.id);
     PostMessageW(context->window, WM_APPS_LOADED, 0,
-                 reinterpret_cast<LPARAM>(new AppsLoadedMessage{apps, fromCache, context->query}));
+                 reinterpret_cast<LPARAM>(new AppsLoadedMessage{apps, fromCache, context->query, context->platform}));
     return 0;
 }
 
@@ -2251,6 +2319,7 @@ struct InstallBatchContext {
     std::vector<int> appIds;
     std::map<int, AppRow> apps;
     bool systemWide;
+    std::wstring platform;
 };
 
 struct InstallProgressUpdate {
@@ -2697,7 +2766,7 @@ static bool InstallDownloadCallback(const lunacompanion::DownloadProgress& progr
 }
 
 static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, HWND window,
-                          int itemIndex, int itemTotal,
+                          int itemIndex, int itemTotal, const std::wstring& platform,
                           const std::wstring& installedVersion = L"", bool* alreadyCurrent = NULL) {
     if (alreadyCurrent) *alreadyCurrent = false;
     if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) return false;
@@ -2711,7 +2780,7 @@ static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, 
     if (!FetchText(url, response)) return false;
     if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) return false;
 
-    std::wstring distribution = FirstDownloadableDistribution(response);
+    std::wstring distribution = FirstDownloadableDistribution(response, platform);
     if (distribution.empty()) return false;
     std::wstring link = JsonString(distribution, L"download_url");
     if (link.empty()) return false;
@@ -2827,6 +2896,7 @@ static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, 
 struct LunaUpdateContext {
     HWND window;
     InstalledApp app;
+    std::wstring platform;
 };
 
 static DWORD WINAPI LunaUpdateThread(LPVOID parameter) {
@@ -2834,7 +2904,7 @@ static DWORD WINAPI LunaUpdateThread(LPVOID parameter) {
     bool alreadyCurrent = false;
     bool installed = InstallOneApp(context->app.appId, context->app.name,
                                    context->app.systemWide, context->window,
-                                   1, 1, context->app.version, &alreadyCurrent);
+                                   1, 1, context->platform, context->app.version, &alreadyCurrent);
     bool cancelled = InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0;
     std::wstring summary;
     if (cancelled)
@@ -2857,7 +2927,7 @@ static void StartLunaUpdate(HWND window) {
     if (!app || app->appId <= 0 || InterlockedExchange(&g_InstallInProgress, 1)) return;
     InterlockedExchange(&g_InstallCancelRequested, 0);
     ShowInstallProgressWindow(window, true);
-    LunaUpdateContext* context = new LunaUpdateContext{window, *app};
+    LunaUpdateContext* context = new LunaUpdateContext{window, *app, ActivePlatformCode()};
     SetInstalledToolbarState();
     HANDLE thread = CreateThread(NULL, 0, LunaUpdateThread, context, 0, NULL);
     if (thread) {
@@ -2880,7 +2950,7 @@ static DWORD WINAPI InstallSelectedAppsThread(LPVOID parameter) {
         std::map<int, AppRow>::const_iterator app = context->apps.find(appId);
         std::wstring name = app == context->apps.end() ? L"App" : app->second.name;
         bool ok = InstallOneApp(appId, name, context->systemWide, context->window,
-                                idx + 1, total);
+                                idx + 1, total, context->platform);
         if (ok) {
             ++completed;
             PostInstallStage(context->window, idx + 1, total, name,
@@ -2922,6 +2992,7 @@ static void StartSelectedAppsInstall(HWND window) {
     context->appIds = g_SelectedAppIds;
     context->apps = g_SelectedAppMetadata;
     context->systemWide = g_SystemWideMode;
+    context->platform = ActivePlatformCode();
     SetSelectedToolbarState();
     HANDLE thread = CreateThread(NULL, 0, InstallSelectedAppsThread, context, 0, NULL);
     if (thread) {
@@ -3146,16 +3217,17 @@ static VOID WINAPI StartAppsLoad(HWND WindowHandle, bool forceRefresh = false) {
         GetWindowTextW(g_EditCtl, query, ARRAYSIZE(query));
     }
     std::wstring key = query;
+    std::wstring platform = ActivePlatformCode();
     if (DataSessionEnabled() && !forceRefresh) {
         std::map<std::wstring, std::vector<AppRow>>::const_iterator cached = g_SearchCatalogs.find(key);
         if (cached != g_SearchCatalogs.end()) {
             PostMessageW(WindowHandle, WM_APPS_LOADED, 0,
-                         reinterpret_cast<LPARAM>(new AppsLoadedMessage{cached->second, true, key}));
+                         reinterpret_cast<LPARAM>(new AppsLoadedMessage{cached->second, true, key, platform}));
             return;
         }
     }
     SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_LOADING_APPS));
-    LoadAppsContext* context = new LoadAppsContext{WindowHandle, key, forceRefresh};
+    LoadAppsContext* context = new LoadAppsContext{WindowHandle, key, platform, forceRefresh};
     HANDLE thread = CreateThread(NULL, 0, LoadAppsThread, context, 0, NULL);
     if (thread) {
         CloseHandle(thread);
@@ -4099,11 +4171,17 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             } else {
                 InterlockedExchange(&g_LoadInProgress, 0);
             }
+            if (result->platform != ActivePlatformCode()) {
+                UpdateStatusProgress();
+                break;
+            }
             if (g_AppListMode != AppListMode_Available) {
                 UpdateStatusProgress();
                 break;
             }
-            if (wParam != 0 && (LONG)wParam != InterlockedExchangeAdd(&g_SelectedCategoryId, 0)) {
+            LONG selectedCategoryId = InterlockedExchangeAdd(&g_SelectedCategoryId, 0);
+            if ((wParam != 0 && (LONG)wParam != selectedCategoryId) ||
+                (wParam == 0 && selectedCategoryId != 0)) {
                 UpdateStatusProgress();
                 break;
             }
@@ -4151,6 +4229,9 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             std::unique_ptr<CategoriesLoadedMessage> result(reinterpret_cast<CategoriesLoadedMessage*>(lParam));
             if (InterlockedExchangeAdd(&g_CategoriesLoadCount, 0) > 0)
                 InterlockedDecrement(&g_CategoriesLoadCount);
+            LONG selectedCategoryId = InterlockedExchangeAdd(&g_SelectedCategoryId, 0);
+            HTREEITEM restoredSelection = NULL;
+            g_RebuildingCategoriesTree = true;
             HTREEITEM child = TreeView_GetChild(g_TreeHandle, g_AvailableRoot);
             while (child) {
                 HTREEITEM next = TreeView_GetNextSibling(g_TreeHandle, child);
@@ -4165,13 +4246,18 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                     INT backendImageIndex = ImageList_AddIcon(g_hTreeImageList, icon);
                     if (backendImageIndex >= 0) imageIndex = backendImageIndex;
                 }
-                AddTreeItem(g_TreeHandle, name, g_AvailableRoot, imageIndex,
-                            result->categories[index].id);
+                HTREEITEM added = AddTreeItem(g_TreeHandle, name, g_AvailableRoot, imageIndex,
+                                              result->categories[index].id);
+                if (selectedCategoryId > 0 && result->categories[index].id == selectedCategoryId)
+                    restoredSelection = added;
             }
             for (const CategoryRow& category : result->categories)
                 ApplyCachedCategoryIcon(category);
             StartCategoryIconLoader(Hwnd, result->categories);
             TreeView_Expand(g_TreeHandle, g_AvailableRoot, TVE_EXPAND);
+            if (restoredSelection)
+                TreeView_SelectItem(g_TreeHandle, restoredSelection);
+            g_RebuildingCategoriesTree = false;
             SendMessageW(g_StatusHandle, SB_SETTEXTW, 0, (LPARAM)l10n::Tr(STR_CATEGORIES_LOADED));
             UpdateStatusProgress();
             break;
@@ -4298,7 +4384,12 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                     }
                     bool clearCache = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                     if (clearCache) ClearLunaBoxCache();
-                    StartAppsLoad(Hwnd, true);
+                    ClearSessionCatalogs();
+                    LONG selectedCategoryId = InterlockedExchangeAdd(&g_SelectedCategoryId, 0);
+                    if (selectedCategoryId > 0)
+                        StartCategoryAppsLoad(Hwnd, (INT)selectedCategoryId, true);
+                    else
+                        StartAppsLoad(Hwnd, true);
                     StartCategoriesLoad(Hwnd, true);
                     break;
                 }
@@ -4468,7 +4559,8 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 break;
             }
             if (Notification->hwndFrom == g_TreeHandle &&
-                Notification->code == TVN_SELCHANGEDW) {
+                Notification->code == TVN_SELCHANGEDW &&
+                !g_RebuildingCategoriesTree) {
                 NMTREEVIEWW* treeNotification = reinterpret_cast<NMTREEVIEWW*>(lParam);
                 HTREEITEM selectedItem = treeNotification->itemNew.hItem;
                 if (selectedItem == g_AvailableRoot) {
@@ -4720,6 +4812,8 @@ INT WINAPI InitGUI(HINSTANCE Instance, INT ShowCmd) {
         return 0;
 
     LoadContentLanguage();
+    LoadPlatformPreference();
+    DetectedPlatformCode();
     LoadCacheMode();
     ApplyCacheModePolicy();
     GdiplusStartupInput gdiplusInput;

@@ -27,6 +27,7 @@ using namespace l10n;
 static HWND g_SettingsDialog = NULL;
 static HWND g_SettingsLanguageCombo = NULL;
 static HWND g_SettingsCacheCombo = NULL;
+static HWND g_SettingsPlatformCombo = NULL;
 static HFONT g_SettingsFont = NULL;
 
 static const DWORD kOneDaySeconds = 24 * 60 * 60;
@@ -93,6 +94,34 @@ static void SaveCacheMode() {
     }
 }
 
+static void LoadPlatformPreference() {
+    HKEY key = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\LunaBox", 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        wchar_t platform[32] = L"auto";
+        DWORD size = sizeof(platform);
+        DWORD type = REG_SZ;
+        if (RegQueryValueExW(key, L"Platform", NULL, &type,
+                             reinterpret_cast<BYTE*>(platform), &size) == ERROR_SUCCESS)
+            g_PlatformPreference = platform;
+        RegCloseKey(key);
+    }
+    if (g_PlatformPreference != L"auto" && g_PlatformPreference != L"all" &&
+        g_PlatformPreference != L"windows_xp" && g_PlatformPreference != L"windows_vista" &&
+        g_PlatformPreference != L"windows_7")
+        g_PlatformPreference = L"auto";
+}
+
+static void SavePlatformPreference() {
+    HKEY key = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\LunaBox", 0, NULL, 0,
+                        KEY_WRITE, NULL, &key, NULL) == ERROR_SUCCESS) {
+        RegSetValueExW(key, L"Platform", 0, REG_SZ,
+                       reinterpret_cast<const BYTE*>(g_PlatformPreference.c_str()),
+                       (DWORD)((g_PlatformPreference.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(key);
+    }
+}
+
 static bool DataSessionEnabled() {
     return g_CacheMode != CACHE_NONE;
 }
@@ -138,6 +167,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND window, UINT message,
         case WM_COMMAND:
             if (LOWORD(wParam) == 2002) {
                 static const wchar_t* languages[] = {L"en", L"ru", L"kk", L"ua", L"be"};
+                static const wchar_t* platforms[] = {L"auto", L"all", L"windows_xp", L"windows_vista", L"windows_7"};
                 LRESULT selected = SendMessageW(g_SettingsLanguageCombo, CB_GETCURSEL, 0, 0);
                 LRESULT previousLanguage = -1;
                 for (INT index = 0; index < 5; ++index)
@@ -150,6 +180,14 @@ static LRESULT CALLBACK SettingsWindowProc(HWND window, UINT message,
                     g_CacheMode = (int)cacheSelection;
                     SaveCacheMode();
                 }
+                bool platformChanged = false;
+                LRESULT platformSelection = SendMessageW(g_SettingsPlatformCombo, CB_GETCURSEL, 0, 0);
+                if (platformSelection >= 0 && platformSelection < 5 &&
+                    g_PlatformPreference != platforms[platformSelection]) {
+                    platformChanged = true;
+                    g_PlatformPreference = platforms[platformSelection];
+                    SavePlatformPreference();
+                }
                 if (selected >= 0 && selected < 5) {
                     g_ContentLanguage = languages[selected];
                     SaveContentLanguage();
@@ -157,10 +195,13 @@ static LRESULT CALLBACK SettingsWindowProc(HWND window, UINT message,
                     UpdateUILanguage();
                 }
                 HWND owner = GetWindow(window, GW_OWNER);
-                if (selected != previousLanguage)
+                if (selected != previousLanguage) {
+                    ClearSessionCatalogs();
                     ClearLunaBoxCache();
-                else if (cacheChanged)
-                    ApplyCacheModePolicy();
+                } else {
+                    if (platformChanged) ClearSessionCatalogs();
+                    if (cacheChanged) ApplyCacheModePolicy();
+                }
                 if (owner) PostMessageW(owner, WM_COMMAND, BUTTON_REFRESH, 0);
                 DestroyWindow(window);
                 return 0;
@@ -174,6 +215,7 @@ static LRESULT CALLBACK SettingsWindowProc(HWND window, UINT message,
             g_SettingsDialog = NULL;
             g_SettingsLanguageCombo = NULL;
             g_SettingsCacheCombo = NULL;
+            g_SettingsPlatformCombo = NULL;
             return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
@@ -196,7 +238,7 @@ static void ShowSettings(HWND owner) {
     EnableWindow(owner, FALSE);
     g_SettingsDialog = CreateWindowExW(WS_EX_DLGMODALFRAME, className, l10n::Tr(STR_SETTINGS_TITLE),
                                        WS_CAPTION | WS_SYSMENU,
-                                       CW_USEDEFAULT, CW_USEDEFAULT, ScaleDpi(300), ScaleDpi(205),
+                                       CW_USEDEFAULT, CW_USEDEFAULT, ScaleDpi(300), ScaleDpi(262),
                                        owner, NULL, GetModuleHandleW(NULL), NULL);
     if (!g_SettingsDialog) {
         EnableWindow(owner, TRUE);
@@ -239,8 +281,32 @@ static void ShowSettings(HWND owner) {
         if (g_CacheMode == index)
             SendMessageW(g_SettingsCacheCombo, CB_SETCURSEL, item, 0);
     }
+    HWND platformLabel = CreateWindowW(L"STATIC", l10n::Tr(STR_PLATFORM), WS_CHILD | WS_VISIBLE,
+                                       ScaleDpi(20), ScaleDpi(125), ScaleDpi(240), ScaleDpi(18), g_SettingsDialog, NULL,
+                                       GetModuleHandleW(NULL), NULL);
+    g_SettingsPlatformCombo = CreateWindowW(WC_COMBOBOXW, NULL,
+                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                            ScaleDpi(20), ScaleDpi(146), ScaleDpi(240), ScaleDpi(150), g_SettingsDialog,
+                                            (HMENU)2004, GetModuleHandleW(NULL), NULL);
+    WCHAR autoPlatformLabel[128];
+    wsprintfW(autoPlatformLabel, l10n::Tr(STR_PLATFORM_AUTO),
+              PlatformDisplayName(DetectedPlatformCode()).c_str());
+    const wchar_t* platformLabels[] = {
+        autoPlatformLabel,
+        l10n::Tr(STR_PLATFORM_ALL),
+        L"Windows XP",
+        L"Windows Vista",
+        L"Windows 7"
+    };
+    const wchar_t* platformCodes[] = {L"auto", L"all", L"windows_xp", L"windows_vista", L"windows_7"};
+    for (INT index = 0; index < 5; ++index) {
+        INT item = (INT)SendMessageW(g_SettingsPlatformCombo, CB_ADDSTRING, 0,
+                                     (LPARAM)platformLabels[index]);
+        if (g_PlatformPreference == platformCodes[index])
+            SendMessageW(g_SettingsPlatformCombo, CB_SETCURSEL, item, 0);
+    }
     HWND apply = CreateWindowW(L"BUTTON", l10n::Tr(STR_APPLY), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                               ScaleDpi(185), ScaleDpi(145), ScaleDpi(75), ScaleDpi(26), g_SettingsDialog, (HMENU)2002,
+                               ScaleDpi(185), ScaleDpi(200), ScaleDpi(75), ScaleDpi(26), g_SettingsDialog, (HMENU)2002,
                                GetModuleHandleW(NULL), NULL);
     g_SettingsFont = CreateUIFont(15);
     SendMessageW(g_SettingsDialog, WM_SETFONT, (WPARAM)g_SettingsFont, TRUE);
@@ -248,6 +314,8 @@ static void ShowSettings(HWND owner) {
     SendMessageW(g_SettingsLanguageCombo, WM_SETFONT, (WPARAM)g_SettingsFont, TRUE);
     SendMessageW(cacheLabel, WM_SETFONT, (WPARAM)g_SettingsFont, TRUE);
     SendMessageW(g_SettingsCacheCombo, WM_SETFONT, (WPARAM)g_SettingsFont, TRUE);
+    SendMessageW(platformLabel, WM_SETFONT, (WPARAM)g_SettingsFont, TRUE);
+    SendMessageW(g_SettingsPlatformCombo, WM_SETFONT, (WPARAM)g_SettingsFont, TRUE);
     SendMessageW(apply, WM_SETFONT, (WPARAM)g_SettingsFont, TRUE);
     ShowWindow(g_SettingsDialog, SW_SHOW);
     UpdateWindow(g_SettingsDialog);

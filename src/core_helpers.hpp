@@ -224,13 +224,36 @@ inline std::vector<CategoryRow> ParseCategories(const std::wstring& json) {
     return categories;
 }
 
-inline std::wstring FirstDownloadableDistribution(const std::wstring& json) {
+inline bool DistributionMatchesPlatform(const std::wstring& distObject,
+                                        const std::wstring& platformCode) {
+    if (platformCode.empty()) return true;
+    std::wstring needle = L"\"" + platformCode + L"\"";
+    size_t pos = distObject.find(L"\"platforms\"");
+    if (pos != std::wstring::npos) {
+        size_t arrayOpen = distObject.find(L'[', pos + 11);
+        if (arrayOpen != std::wstring::npos) {
+            size_t arrayClose = MatchJsonBrace(distObject, arrayOpen);
+            if (arrayClose != std::wstring::npos) {
+                std::wstring arr = distObject.substr(arrayOpen, arrayClose - arrayOpen + 1);
+                if (arr.find(needle) != std::wstring::npos) return true;
+            }
+        }
+    }
+    std::wstring singlePlatform = JsonObject(distObject, L"platform");
+    if (!singlePlatform.empty() && EqualsIgnoreCase(JsonString(singlePlatform, L"code"), platformCode))
+        return true;
+    return false;
+}
+
+inline std::wstring FirstDownloadableDistribution(const std::wstring& json,
+                                                  const std::wstring& preferredPlatform = L"") {
     size_t resultsPos = json.find(L"\"results\"");
     if (resultsPos == std::wstring::npos) return L"";
     size_t arrayOpen = json.find(L'[', resultsPos + 9);
     if (arrayOpen == std::wstring::npos) return L"";
     size_t arrayClose = MatchJsonBrace(json, arrayOpen);
     if (arrayClose == std::wstring::npos) return L"";
+    std::wstring fallback;
     size_t position = arrayOpen + 1;
     while (position < arrayClose) {
         size_t begin = json.find(L'{', position);
@@ -238,10 +261,15 @@ inline std::wstring FirstDownloadableDistribution(const std::wstring& json) {
         size_t end = MatchJsonBrace(json, begin);
         if (end == std::wstring::npos || end > arrayClose) break;
         std::wstring item = json.substr(begin, end - begin + 1);
-        if (!JsonString(item, L"download_url").empty()) return item;
+        if (!JsonString(item, L"download_url").empty()) {
+            if (preferredPlatform.empty() || DistributionMatchesPlatform(item, preferredPlatform))
+                return item;
+            if (fallback.empty())
+                fallback = item;
+        }
         position = end + 1;
     }
-    return L"";
+    return fallback;
 }
 
 inline bool SafeArchivePath(std::wstring& path) {
@@ -458,4 +486,25 @@ inline bool ParseGitHubRelease(const std::wstring& json, ReleaseInfo& out) {
         out.assetSize = fallbackExeSize;
     }
     return !out.downloadUrl.empty();
+}
+
+inline std::wstring PlatformCodeForWindowsVersion(unsigned long major, unsigned long minor) {
+    if (major < 6) return L"windows_xp";
+    if (major == 6 && minor == 0) return L"windows_vista";
+    return L"windows_7";
+}
+
+inline std::wstring PlatformDisplayName(const std::wstring& code) {
+    if (code == L"windows_xp") return L"Windows XP";
+    if (code == L"windows_vista") return L"Windows Vista";
+    if (code == L"windows_7") return L"Windows 7";
+    return code;
+}
+
+inline std::wstring ResolveActivePlatformCode(const std::wstring& preference,
+                                              const std::wstring& detectedCode) {
+    if (preference == L"all") return L"";
+    if (preference == L"windows_xp" || preference == L"windows_vista" || preference == L"windows_7")
+        return preference;
+    return detectedCode;
 }

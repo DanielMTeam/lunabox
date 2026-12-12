@@ -282,6 +282,61 @@ void TestGitHubReleaseParserAndSha256() {
     EXPECT(ExtractSha256Token(L"short123").empty());
 }
 
+void TestPlatformDetectionAndFiltering() {
+    // Windows version mapping -> LunaStore API v3 platform codes
+    EXPECT(PlatformCodeForWindowsVersion(5, 0) == L"windows_xp");    // Windows 2000
+    EXPECT(PlatformCodeForWindowsVersion(5, 1) == L"windows_xp");    // Windows XP
+    EXPECT(PlatformCodeForWindowsVersion(5, 2) == L"windows_xp");    // Windows XP x64 / 2003
+    EXPECT(PlatformCodeForWindowsVersion(6, 0) == L"windows_vista"); // Windows Vista
+    EXPECT(PlatformCodeForWindowsVersion(6, 1) == L"windows_7");     // Windows 7
+    EXPECT(PlatformCodeForWindowsVersion(6, 2) == L"windows_7");     // Windows 8
+    EXPECT(PlatformCodeForWindowsVersion(6, 3) == L"windows_7");     // Windows 8.1
+    EXPECT(PlatformCodeForWindowsVersion(10, 0) == L"windows_7");    // Windows 10/11
+
+    // Display names
+    EXPECT(PlatformDisplayName(L"windows_xp") == L"Windows XP");
+    EXPECT(PlatformDisplayName(L"windows_vista") == L"Windows Vista");
+    EXPECT(PlatformDisplayName(L"windows_7") == L"Windows 7");
+    EXPECT(PlatformDisplayName(L"custom_os") == L"custom_os");
+
+    // Preference resolution
+    EXPECT(ResolveActivePlatformCode(L"auto", L"windows_xp") == L"windows_xp");
+    EXPECT(ResolveActivePlatformCode(L"auto", L"windows_7") == L"windows_7");
+    EXPECT(ResolveActivePlatformCode(L"all", L"windows_xp").empty());
+    EXPECT(ResolveActivePlatformCode(L"windows_xp", L"windows_7") == L"windows_xp");
+    EXPECT(ResolveActivePlatformCode(L"windows_vista", L"windows_xp") == L"windows_vista");
+    EXPECT(ResolveActivePlatformCode(L"windows_7", L"windows_xp") == L"windows_7");
+    EXPECT(ResolveActivePlatformCode(L"unknown_pref", L"windows_vista") == L"windows_vista");
+
+    // Platform-aware FirstDownloadableDistribution:
+    // #1 is windows_7 (downloadable), #2 is windows_xp (download_url: null), #3 is windows_xp (downloadable)
+    const std::wstring multiPlatDists =
+        L"{\"count\":3,\"next\":null,\"previous\":null,\"results\":["
+        L"{\"id\":10,\"app\":5,\"version\":\"7.0\",\"download_url\":\"https://api.lunastore.app/v3/distributions/10/download/\","
+        L"\"has_download\":true,\"lunabox_manifest\":null,\"platform\":{\"id\":2,\"code\":\"windows_7\"}},"
+        L"{\"id\":11,\"app\":5,\"version\":\"1.0\",\"download_url\":null,"
+        L"\"has_download\":false,\"lunabox_manifest\":null,\"platform\":{\"id\":1,\"code\":\"windows_xp\"}},"
+        L"{\"id\":12,\"app\":5,\"version\":\"2.0\",\"download_url\":\"https://api.lunastore.app/v3/distributions/12/download/\","
+        L"\"has_download\":true,\"lunabox_manifest\":null,\"platform\":{\"id\":1,\"code\":\"windows_xp\"}}"
+        L"]}";
+
+    std::wstring xpDist = FirstDownloadableDistribution(multiPlatDists, L"windows_xp");
+    EXPECT(JsonInteger(xpDist, L"id") == 12);
+    EXPECT(JsonString(xpDist, L"version") == L"2.0");
+
+    std::wstring win7Dist = FirstDownloadableDistribution(multiPlatDists, L"windows_7");
+    EXPECT(JsonInteger(win7Dist, L"id") == 10);
+    EXPECT(JsonString(win7Dist, L"version") == L"7.0");
+
+    // When preferred platform is not present, fall back to first downloadable distribution
+    std::wstring vistaFallback = FirstDownloadableDistribution(multiPlatDists, L"windows_vista");
+    EXPECT(JsonInteger(vistaFallback, L"id") == 10);
+
+    // Empty preferred platform ("all") picks first downloadable distribution
+    std::wstring anyDist = FirstDownloadableDistribution(multiPlatDists, L"");
+    EXPECT(JsonInteger(anyDist, L"id") == 10);
+}
+
 } // namespace
 
 int main() {
@@ -291,6 +346,7 @@ int main() {
     TestVersionsAndFormatters();
     TestTranslationsIntegrity();
     TestGitHubReleaseParserAndSha256();
+    TestPlatformDetectionAndFiltering();
 
     std::printf("LunaBox unit tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

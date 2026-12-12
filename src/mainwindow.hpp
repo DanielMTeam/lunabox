@@ -13,8 +13,12 @@ enum AppListMode {
 };
 
 extern std::wstring g_ContentLanguage;
+extern std::wstring g_PlatformPreference;
 extern int g_CacheMode;
 void ClearLunaBoxCache();
+void ClearSessionCatalogs();
+std::wstring DetectedPlatformCode();
+std::wstring ActivePlatformCode();
 VOID WINAPI UpdateUILanguage();
 HFONT WINAPI CreateUIFont(INT Height);
 
