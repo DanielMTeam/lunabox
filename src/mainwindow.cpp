@@ -1,6 +1,7 @@
 #include "mainwindow.hpp"
 
 #include <commctrl.h>
+#include <richedit.h>
 #include <gdiplus.h>
 #include <mmsystem.h>
 #include <objidl.h>
@@ -180,6 +181,11 @@ static std::wstring g_ScreenshotPath;
 static ULONG_PTR g_GdiplusToken = 0;
 static WNDPROC g_OriginalScreenshotProc = NULL;
 static WNDPROC g_OriginalEditProc = NULL;
+static WNDPROC g_OriginalDetailsProc = NULL;
+static HMODULE g_RichEditModule = NULL;
+static bool g_DetailsDescriptionIsRichEdit = false;
+static std::wstring g_DetailsDescriptionPlain;
+static std::vector<MarkdownLink> g_DetailsDescriptionLinks;
 
 HIMAGELIST g_hImageList = NULL,
     g_hTreeImageList = NULL,
@@ -1596,7 +1602,7 @@ static VOID WINAPI AddListViewRow(HWND ListView, INT Index, const AppRow& app, I
     Item.iImage = ImageIndex;
     ListView_InsertItem(ListView, &Item);
     ListView_SetItemText(ListView, Index, 1, const_cast<PWSTR>(app.version.c_str()));
-    std::wstring DescriptionText = ClampDescription(app.description, 512);
+    std::wstring DescriptionText = ClampDescription(MarkdownToPlainText(app.description, true), 512);
     ListView_SetItemText(ListView, Index, 2, const_cast<PWSTR>(DescriptionText.c_str()));
     if ((g_AppListMode == AppListMode_Available || g_AppListMode == AppListMode_SelectedForInstall) &&
         IsAppSelected(app.id))
@@ -3398,6 +3404,103 @@ static void StartSelfUpdateDownload(HWND window, const ReleaseInfo& release) {
     }
 }
 
+struct RtfStreamState {
+    const char* data;
+    size_t size;
+    size_t offset;
+};
+
+static DWORD CALLBACK RtfStreamInCallback(DWORD_PTR dwCookie, LPBYTE pbBuff, LONG cb, LONG* pcb) {
+    RtfStreamState* state = reinterpret_cast<RtfStreamState*>(dwCookie);
+    if (!state || state->offset >= state->size) {
+        if (pcb) *pcb = 0;
+        return 0;
+    }
+    size_t remaining = state->size - state->offset;
+    size_t toCopy = (size_t)cb < remaining ? (size_t)cb : remaining;
+    memcpy(pbBuff, state->data + state->offset, toCopy);
+    state->offset += toCopy;
+    if (pcb) *pcb = (LONG)toCopy;
+    return 0;
+}
+
+static void SetDetailsDescriptionMarkdown(const std::wstring& markdown, bool allowMarkdown = true) {
+    if (!g_DetailsDescription) return;
+    std::wstring body = markdown;
+    if (body.empty()) body = l10n::Tr(STR_NO_DESCRIPTION);
+    if (body.size() > 4096) body = body.substr(0, 4096) + L"...";
+
+    std::wstring prefix = ExtractLabelPrefix(l10n::Tr(STR_DESCRIPTION_LABEL));
+    g_DetailsDescriptionPlain = prefix + (allowMarkdown ? MarkdownToPlainText(body, false) : body);
+    g_DetailsDescriptionLinks.clear();
+
+    if (g_DetailsDescriptionIsRichEdit) {
+        std::string rtf;
+        if (allowMarkdown) {
+            rtf = MarkdownToRtf(prefix, body, 18, &g_DetailsDescriptionLinks);
+        } else {
+            rtf = "{\\rtf1\\ansi\\ansicpg1251\\deff0"
+                  "{\\fonttbl{\\f0\\fswiss\\fcharset0 Tahoma;}}"
+                  "{\\colortbl;\\red0\\green0\\blue0;}"
+                  "\\viewkind4\\uc1\\pard\\f0\\fs18\\cf1 ";
+            AppendRtfEscaped(rtf, g_DetailsDescriptionPlain);
+            rtf += "}";
+        }
+        RtfStreamState state{rtf.data(), rtf.size(), 0};
+        EDITSTREAM es;
+        ZeroMemory(&es, sizeof(es));
+        es.dwCookie = reinterpret_cast<DWORD_PTR>(&state);
+        es.pfnCallback = RtfStreamInCallback;
+        SendMessageW(g_DetailsDescription, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&es));
+        SendMessageW(g_DetailsDescription, EM_SETSEL, 0, 0);
+        SendMessageW(g_DetailsDescription, EM_SCROLLCARET, 0, 0);
+    } else {
+        SetWindowTextW(g_DetailsDescription, g_DetailsDescriptionPlain.c_str());
+    }
+}
+
+static LRESULT CALLBACK DetailsContainerProc(HWND window, UINT message,
+                                             WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NOTIFY) {
+        LPNMHDR hdr = reinterpret_cast<LPNMHDR>(lParam);
+        if (hdr && hdr->hwndFrom == g_DetailsDescription && hdr->code == EN_LINK) {
+            ENLINK* link = reinterpret_cast<ENLINK*>(lParam);
+            if (link->msg == WM_LBUTTONUP && link->chrg.cpMax > link->chrg.cpMin) {
+                LONG len = link->chrg.cpMax - link->chrg.cpMin;
+                if (len > 0 && len < 2048) {
+                    std::wstring text((size_t)len + 1, L'\0');
+                    TEXTRANGEW tr;
+                    tr.chrg = link->chrg;
+                    tr.lpstrText = &text[0];
+                    LRESULT got = SendMessageW(g_DetailsDescription, EM_GETTEXTRANGE, 0,
+                                               reinterpret_cast<LPARAM>(&tr));
+                    if (got > 0) {
+                        text.resize((size_t)got);
+                        std::wstring targetUrl;
+                        if (IsSafeWebUrl(text)) {
+                            targetUrl = text;
+                        } else {
+                            for (const MarkdownLink& item : g_DetailsDescriptionLinks) {
+                                if ((item.label == text || text.find(item.url) != std::wstring::npos) &&
+                                    IsSafeWebUrl(item.url)) {
+                                    targetUrl = item.url;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!targetUrl.empty()) {
+                            ShellExecuteW(g_WindowHandle, L"open", targetUrl.c_str(),
+                                          NULL, NULL, SW_SHOWNORMAL);
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+    }
+    return CallWindowProcW(g_OriginalDetailsProc, window, message, wParam, lParam);
+}
+
 static void UpdateInstalledDetails() {
     const InstalledApp* app = SelectedInstalledApp();
     if (!app) {
@@ -3416,9 +3519,7 @@ static void UpdateInstalledDetails() {
     wsprintfW(Details, l10n::Tr(STR_VERSION_LABEL), versionText);
     SetWindowTextW(g_DetailsVersion, Details);
     std::wstring publisher = ClampDescription(app->publisher, 512);
-    if (publisher.empty()) publisher = l10n::Tr(STR_NO_DESCRIPTION);
-    wsprintfW(Details, l10n::Tr(STR_DESCRIPTION_LABEL), publisher.c_str());
-    SetWindowTextW(g_DetailsDescription, Details);
+    SetDetailsDescriptionMarkdown(publisher, false);
 
     if (g_DetailsAppIconBitmap) {
         DeleteObject(g_DetailsAppIconBitmap);
@@ -3496,20 +3597,24 @@ static LRESULT CALLBACK EditControlProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
     return CallWindowProcW(g_OriginalEditProc, hwnd, uMsg, wParam, lParam);
 }
 
-static INT WINAPI MeasureStaticHeight(HWND Control, INT Width, INT MinimumHeight) {
+static INT WINAPI MeasureDescriptionHeight(HWND Control, INT Width, INT MinimumHeight) {
     HDC Dc = GetDC(Control);
     if (!Dc) return MinimumHeight;
 
-    HFONT Font = (HFONT)SendMessageW(Control, WM_GETFONT, 0, 0);
+    HFONT Font = (HFONT)SendMessageW(g_DetailsName ? g_DetailsName : Control, WM_GETFONT, 0, 0);
     HGDIOBJ PreviousFont = Font ? SelectObject(Dc, Font) : NULL;
-    RECT TextRect = {0, 0, Width, 0};
-    WCHAR Text[1024] = L"";
-    GetWindowTextW(Control, Text, ARRAYSIZE(Text));
-    DrawTextW(Dc, Text, -1, &TextRect, DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK);
+    INT innerWidth = Width > ScaleDpi(24) ? (Width - ScaleDpi(24)) : Width;
+    RECT TextRect = {0, 0, innerWidth, 0};
+    const std::wstring& text = g_DetailsDescriptionPlain;
+    if (!text.empty()) {
+        DrawTextW(Dc, text.c_str(), (int)text.size(), &TextRect,
+                  DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK);
+    }
 
     if (PreviousFont) SelectObject(Dc, PreviousFont);
     ReleaseDC(Control, Dc);
-    return (TextRect.bottom > MinimumHeight) ? TextRect.bottom : MinimumHeight;
+    INT measured = TextRect.bottom + ScaleDpi(12);
+    return (measured > MinimumHeight) ? measured : MinimumHeight;
 }
 
 static VOID WINAPI UpdateDetails() {
@@ -3581,10 +3686,7 @@ static VOID WINAPI UpdateDetails() {
     SetWindowTextW(g_DetailsName, Details);
     wsprintfW(Details, l10n::Tr(STR_VERSION_LABEL), Version[0] ? Version : l10n::Tr(STR_UNKNOWN));
     SetWindowTextW(g_DetailsVersion, Details);
-    std::wstring Desc = ClampDescription(FullDescription, 512);
-    if (Desc.empty()) Desc = l10n::Tr(STR_NO_DESCRIPTION);
-    wsprintfW(Details, l10n::Tr(STR_DESCRIPTION_LABEL), Desc.c_str());
-    SetWindowTextW(g_DetailsDescription, Details);
+    SetDetailsDescriptionMarkdown(FullDescription, true);
 
     g_DetailsVisible = TRUE;
     ShowWindow(g_DetailsHandle, SW_SHOW);
@@ -3732,9 +3834,41 @@ static HWND WINAPI AddDetails(HWND WindowHandle) {
     g_DetailsVersion = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | SS_LEFT | SS_NOPREFIX,
                                         0, 0, ScaleDpi(300), ScaleDpi(24), DetailsHandle, NULL,
                                         GetModuleHandle(NULL), NULL);
-    g_DetailsDescription = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | SS_LEFT | SS_NOPREFIX,
-                                           0, 0, ScaleDpi(300), ScaleDpi(40), DetailsHandle, NULL,
-                                           GetModuleHandle(NULL), NULL);
+    g_OriginalDetailsProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+        DetailsHandle, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(DetailsContainerProc)));
+
+    const wchar_t* richClass = NULL;
+    if (!g_RichEditModule) {
+        g_RichEditModule = LoadLibraryW(L"msftedit.dll");
+        if (g_RichEditModule) richClass = MSFTEDIT_CLASS;
+        else {
+            g_RichEditModule = LoadLibraryW(L"riched20.dll");
+            if (g_RichEditModule) richClass = RICHEDIT_CLASSW;
+        }
+    } else {
+        richClass = GetModuleHandleW(L"msftedit.dll") ? MSFTEDIT_CLASS : RICHEDIT_CLASSW;
+    }
+
+    g_DetailsDescription = NULL;
+    g_DetailsDescriptionIsRichEdit = false;
+    if (richClass) {
+        g_DetailsDescription = CreateWindowExW(
+            0, richClass, L"",
+            WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+            0, 0, ScaleDpi(300), ScaleDpi(40), DetailsHandle, NULL,
+            GetModuleHandle(NULL), NULL);
+        if (g_DetailsDescription) {
+            g_DetailsDescriptionIsRichEdit = true;
+            SendMessageW(g_DetailsDescription, EM_SETBKGNDCOLOR, 0, (LPARAM)GetSysColor(COLOR_BTNFACE));
+            SendMessageW(g_DetailsDescription, EM_AUTOURLDETECT, TRUE, 0);
+            SendMessageW(g_DetailsDescription, EM_SETEVENTMASK, 0, ENM_LINK);
+        }
+    }
+    if (!g_DetailsDescription) {
+        g_DetailsDescription = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | SS_LEFT | SS_NOPREFIX,
+                                               0, 0, ScaleDpi(300), ScaleDpi(40), DetailsHandle, NULL,
+                                               GetModuleHandle(NULL), NULL);
+    }
     g_DetailsScreenshot = CreateWindowExW(WS_EX_CLIENTEDGE, L"STATIC", l10n::Tr(STR_SCREENSHOT_UNAVAILABLE),
                                           WS_CHILD | WS_CLIPCHILDREN | SS_CENTER | SS_CENTERIMAGE | SS_BITMAP | SS_NOPREFIX,
                                           0, 0, ScaleDpi(180), ScaleDpi(80), DetailsHandle, NULL,
@@ -4024,7 +4158,16 @@ static VOID WINAPI Reposition(HWND WindowHandle) {
                     TextWidth = RightWidth - DetailsX - ScaleDpi(62) - ScaleDpi(16);
         if (TextWidth < ScaleDpi(160)) TextWidth = ScaleDpi(160);
 
-        INT DescriptionHeight = MeasureStaticHeight(g_DetailsDescription, TextWidth, ScaleDpi(20));
+        INT DescriptionHeight = MeasureDescriptionHeight(g_DetailsDescription, TextWidth, ScaleDpi(24));
+        INT MaxDescHeight = g_DetailsExpanded
+            ? (ContentHeight > (DWORD)(DetailsY + ScaleDpi(180))
+                   ? (INT)(ContentHeight * 45 / 100)
+                   : ScaleDpi(120))
+            : (ContentHeight > (DWORD)ScaleDpi(240)
+                   ? (INT)(ContentHeight * 35 / 100)
+                   : ScaleDpi(80));
+        if (MaxDescHeight < ScaleDpi(60)) MaxDescHeight = ScaleDpi(60);
+        if (DescriptionHeight > MaxDescHeight) DescriptionHeight = MaxDescHeight;
         DWORD DetailsHeight = DetailsY + ScaleDpi(56) + DescriptionHeight + ScaleDpi(16),
             DetailsPanelHeight = g_DetailsExpanded ? ContentHeight : DetailsHeight,
           ListHeight = (!DetailsVisible)

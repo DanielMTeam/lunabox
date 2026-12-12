@@ -525,3 +525,567 @@ inline std::wstring ResolveActivePlatformCode(const std::wstring& preference,
         return preference;
     return detectedCode;
 }
+
+struct MarkdownLink {
+    std::wstring label;
+    std::wstring url;
+};
+
+inline bool IsSafeWebUrl(const std::wstring& url) {
+    if (url.size() > 7 && EqualsIgnoreCase(url.substr(0, 7), L"http://")) return true;
+    if (url.size() > 8 && EqualsIgnoreCase(url.substr(0, 8), L"https://")) return true;
+    return false;
+}
+
+inline std::wstring ExtractLabelPrefix(const wchar_t* formatTemplate) {
+    if (!formatTemplate) return L"";
+    std::wstring tmpl(formatTemplate);
+    size_t pos = tmpl.find(L"%s");
+    if (pos == std::wstring::npos) return tmpl;
+    return tmpl.substr(0, pos);
+}
+
+inline void AppendRtfChar(std::string& out, wchar_t ch) {
+    unsigned long code = static_cast<unsigned long>(ch);
+    if (code == '\\' || code == '{' || code == '}') {
+        out.push_back('\\');
+        out.push_back(static_cast<char>(code));
+    } else if (code == '\t') {
+        out += "\\tab ";
+    } else if (code >= 0x20 && code < 0x80) {
+        out.push_back(static_cast<char>(code));
+    } else if (code >= 0x80 && code <= 0xFFFF) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "\\u%d?", static_cast<int>(static_cast<int16_t>(code)));
+        out += buf;
+    } else if (code > 0xFFFF) {
+        unsigned long cp = code - 0x10000UL;
+        int16_t hi = static_cast<int16_t>(0xD800UL + (cp >> 10));
+        int16_t lo = static_cast<int16_t>(0xDC00UL + (cp & 0x3FFUL));
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "\\u%d?\\u%d?", static_cast<int>(hi), static_cast<int>(lo));
+        out += buf;
+    }
+}
+
+inline void AppendRtfEscaped(std::string& out, const std::wstring& text) {
+    for (wchar_t ch : text) AppendRtfChar(out, ch);
+}
+
+inline bool IsMarkdownEscapable(wchar_t c) {
+    return c == L'\\' || c == L'`' || c == L'*' || c == L'_' || c == L'{' || c == L'}' ||
+           c == L'[' || c == L']' || c == L'(' || c == L')' || c == L'#' || c == L'+' ||
+           c == L'-' || c == L'.' || c == L'!' || c == L'~' || c == L'>';
+}
+
+inline bool IsWordChar(wchar_t c) {
+    return std::iswalnum(c) != 0;
+}
+
+inline size_t FindClosingDelimiter(const std::wstring& s, size_t start, const wchar_t* delim,
+                                   size_t delimLen, bool requireWordBoundary) {
+    for (size_t i = start; i + delimLen <= s.size(); ++i) {
+        if (s[i] == L'\\' && i + 1 < s.size()) {
+            ++i;
+            continue;
+        }
+        if (s[i] == L'`') {
+            size_t endCode = s.find(L'`', i + 1);
+            if (endCode != std::wstring::npos) {
+                i = endCode;
+                continue;
+            }
+        }
+        if (s.compare(i, delimLen, delim, delimLen) == 0) {
+            if (i > start && s[i - 1] == L' ') continue;
+            if (delimLen == 1 && i + 1 < s.size() && s[i + 1] == delim[0]) {
+                ++i;
+                continue;
+            }
+            if (requireWordBoundary && i + delimLen < s.size() && IsWordChar(s[i + delimLen]))
+                continue;
+            return i;
+        }
+    }
+    return std::wstring::npos;
+}
+
+inline void RenderInlineMarkdown(const std::wstring& text, bool toRtf,
+                                 std::string* rtfOut, std::wstring* plainOut,
+                                 std::vector<MarkdownLink>* links, int depth = 0) {
+    if (depth > 6) {
+        if (toRtf && rtfOut) AppendRtfEscaped(*rtfOut, text);
+        if (plainOut) *plainOut += text;
+        return;
+    }
+    size_t i = 0;
+    const size_t n = text.size();
+    while (i < n) {
+        // Backslash escape
+        if (text[i] == L'\\' && i + 1 < n && IsMarkdownEscapable(text[i + 1])) {
+            if (toRtf && rtfOut) AppendRtfChar(*rtfOut, text[i + 1]);
+            if (plainOut) plainOut->push_back(text[i + 1]);
+            i += 2;
+            continue;
+        }
+        // Inline code: `code`
+        if (text[i] == L'`') {
+            size_t close = text.find(L'`', i + 1);
+            if (close != std::wstring::npos && close > i + 1) {
+                std::wstring code = text.substr(i + 1, close - i - 1);
+                if (toRtf && rtfOut) {
+                    *rtfOut += "{\\f1 ";
+                    AppendRtfEscaped(*rtfOut, code);
+                    *rtfOut += "}";
+                }
+                if (plainOut) *plainOut += code;
+                i = close + 1;
+                continue;
+            }
+        }
+        // Image ![alt](url) or Link [label](url)
+        bool isImage = (text[i] == L'!' && i + 1 < n && text[i + 1] == L'[');
+        if (isImage || text[i] == L'[') {
+            size_t labelStart = isImage ? i + 2 : i + 1;
+            size_t labelEnd = std::wstring::npos;
+            for (size_t j = labelStart; j < n; ++j) {
+                if (text[j] == L'\\' && j + 1 < n) { ++j; continue; }
+                if (text[j] == L']') { labelEnd = j; break; }
+            }
+            if (labelEnd != std::wstring::npos && labelEnd + 1 < n && text[labelEnd + 1] == L'(') {
+                size_t urlEnd = text.find(L')', labelEnd + 2);
+                if (urlEnd != std::wstring::npos) {
+                    std::wstring label = text.substr(labelStart, labelEnd - labelStart);
+                    std::wstring url = text.substr(labelEnd + 2, urlEnd - (labelEnd + 2));
+                    // Trim spaces around URL
+                    while (!url.empty() && url.front() == L' ') url.erase(url.begin());
+                    while (!url.empty() && url.back() == L' ') url.pop_back();
+                    if (isImage) {
+                        if (toRtf && rtfOut) AppendRtfEscaped(*rtfOut, label);
+                        if (plainOut) *plainOut += label;
+                    } else if (IsSafeWebUrl(url)) {
+                        std::wstring plainLabel;
+                        RenderInlineMarkdown(label, false, nullptr, &plainLabel, nullptr, depth + 1);
+                        if (plainLabel.empty()) plainLabel = url;
+                        if (links) links->push_back(MarkdownLink{plainLabel, url});
+                        if (toRtf && rtfOut) {
+                            *rtfOut += "{\\field{\\*\\fldinst{HYPERLINK \"";
+                            AppendRtfEscaped(*rtfOut, url);
+                            *rtfOut += "\"}}{\\fldrslt{\\cf2\\ul ";
+                            RenderInlineMarkdown(label, true, rtfOut, nullptr, nullptr, depth + 1);
+                            *rtfOut += "}}}";
+                        }
+                        if (plainOut) *plainOut += plainLabel;
+                    } else {
+                        RenderInlineMarkdown(label, toRtf, rtfOut, plainOut, links, depth + 1);
+                    }
+                    i = urlEnd + 1;
+                    continue;
+                }
+            }
+        }
+        // Bold + Italic: ***text***
+        if (i + 3 < n && text.compare(i, 3, L"***") == 0 && text[i + 3] != L' ') {
+            size_t close = FindClosingDelimiter(text, i + 3, L"***", 3, false);
+            if (close != std::wstring::npos && close > i + 3) {
+                std::wstring inner = text.substr(i + 3, close - (i + 3));
+                if (toRtf && rtfOut) *rtfOut += "{\\b\\i ";
+                RenderInlineMarkdown(inner, toRtf, rtfOut, plainOut, links, depth + 1);
+                if (toRtf && rtfOut) *rtfOut += "}";
+                i = close + 3;
+                continue;
+            }
+        }
+        // Bold: **text**
+        if (i + 2 < n && text.compare(i, 2, L"**") == 0 && text[i + 2] != L' ') {
+            size_t close = FindClosingDelimiter(text, i + 2, L"**", 2, false);
+            if (close != std::wstring::npos && close > i + 2) {
+                std::wstring inner = text.substr(i + 2, close - (i + 2));
+                if (toRtf && rtfOut) *rtfOut += "{\\b ";
+                RenderInlineMarkdown(inner, toRtf, rtfOut, plainOut, links, depth + 1);
+                if (toRtf && rtfOut) *rtfOut += "}";
+                i = close + 2;
+                continue;
+            }
+        }
+        // Bold: __text__ (word-boundary safe)
+        if (i + 2 < n && text.compare(i, 2, L"__") == 0 && text[i + 2] != L' ' &&
+            (i == 0 || !IsWordChar(text[i - 1]))) {
+            size_t close = FindClosingDelimiter(text, i + 2, L"__", 2, true);
+            if (close != std::wstring::npos && close > i + 2) {
+                std::wstring inner = text.substr(i + 2, close - (i + 2));
+                if (toRtf && rtfOut) *rtfOut += "{\\b ";
+                RenderInlineMarkdown(inner, toRtf, rtfOut, plainOut, links, depth + 1);
+                if (toRtf && rtfOut) *rtfOut += "}";
+                i = close + 2;
+                continue;
+            }
+        }
+        // Strikethrough: ~~text~~
+        if (i + 2 < n && text.compare(i, 2, L"~~") == 0 && text[i + 2] != L' ') {
+            size_t close = FindClosingDelimiter(text, i + 2, L"~~", 2, false);
+            if (close != std::wstring::npos && close > i + 2) {
+                std::wstring inner = text.substr(i + 2, close - (i + 2));
+                if (toRtf && rtfOut) *rtfOut += "{\\strike ";
+                RenderInlineMarkdown(inner, toRtf, rtfOut, plainOut, links, depth + 1);
+                if (toRtf && rtfOut) *rtfOut += "}";
+                i = close + 2;
+                continue;
+            }
+        }
+        // Italic: *text*
+        if (text[i] == L'*' && i + 1 < n && text[i + 1] != L' ' && text[i + 1] != L'*') {
+            size_t close = FindClosingDelimiter(text, i + 1, L"*", 1, false);
+            if (close != std::wstring::npos && close > i + 1) {
+                std::wstring inner = text.substr(i + 1, close - (i + 1));
+                if (toRtf && rtfOut) *rtfOut += "{\\i ";
+                RenderInlineMarkdown(inner, toRtf, rtfOut, plainOut, links, depth + 1);
+                if (toRtf && rtfOut) *rtfOut += "}";
+                i = close + 1;
+                continue;
+            }
+        }
+        // Italic: _text_ (word-boundary safe so windows_xp is never touched)
+        if (text[i] == L'_' && i + 1 < n && text[i + 1] != L' ' && text[i + 1] != L'_' &&
+            (i == 0 || !IsWordChar(text[i - 1]))) {
+            size_t close = FindClosingDelimiter(text, i + 1, L"_", 1, true);
+            if (close != std::wstring::npos && close > i + 1) {
+                std::wstring inner = text.substr(i + 1, close - (i + 1));
+                if (toRtf && rtfOut) *rtfOut += "{\\i ";
+                RenderInlineMarkdown(inner, toRtf, rtfOut, plainOut, links, depth + 1);
+                if (toRtf && rtfOut) *rtfOut += "}";
+                i = close + 1;
+                continue;
+            }
+        }
+
+        if (toRtf && rtfOut) AppendRtfChar(*rtfOut, text[i]);
+        if (plainOut) plainOut->push_back(text[i]);
+        ++i;
+    }
+}
+
+inline std::vector<std::wstring> SplitMarkdownLines(const std::wstring& markdown) {
+    std::vector<std::wstring> lines;
+    std::wstring current;
+    for (size_t i = 0; i < markdown.size(); ++i) {
+        wchar_t c = markdown[i];
+        if (c == L'\r') {
+            if (i + 1 < markdown.size() && markdown[i + 1] == L'\n') ++i;
+            lines.push_back(std::move(current));
+            current.clear();
+        } else if (c == L'\n') {
+            lines.push_back(std::move(current));
+            current.clear();
+        } else {
+            current.push_back(c);
+        }
+    }
+    lines.push_back(std::move(current));
+    return lines;
+}
+
+inline bool IsHorizontalRuleLine(const std::wstring& trimmed) {
+    if (trimmed.size() < 3) return false;
+    wchar_t marker = trimmed[0];
+    if (marker != L'-' && marker != L'*' && marker != L'_') return false;
+    int count = 0;
+    for (wchar_t c : trimmed) {
+        if (c == marker) ++count;
+        else if (c != L' ' && c != L'\t') return false;
+    }
+    return count >= 3;
+}
+
+inline int ParseHeadingLevel(const std::wstring& trimmed, std::wstring& bodyOut) {
+    size_t hashes = 0;
+    while (hashes < trimmed.size() && hashes < 6 && trimmed[hashes] == L'#') ++hashes;
+    if (hashes == 0 || hashes >= trimmed.size() || trimmed[hashes] != L' ') return 0;
+    size_t start = hashes + 1;
+    while (start < trimmed.size() && trimmed[start] == L' ') ++start;
+    bodyOut = trimmed.substr(start);
+    while (!bodyOut.empty() && bodyOut.back() == L'#') bodyOut.pop_back();
+    while (!bodyOut.empty() && bodyOut.back() == L' ') bodyOut.pop_back();
+    return static_cast<int>(hashes);
+}
+
+inline bool ParseUnorderedListItem(const std::wstring& line, int& indentLevel, std::wstring& bodyOut) {
+    size_t spaces = 0;
+    while (spaces < line.size() && (line[spaces] == L' ' || line[spaces] == L'\t'))
+        spaces += (line[spaces] == L'\t' ? 2 : 1);
+    size_t pos = 0;
+    while (pos < line.size() && (line[pos] == L' ' || line[pos] == L'\t')) ++pos;
+    if (pos + 1 < line.size() &&
+        (line[pos] == L'-' || line[pos] == L'*' || line[pos] == L'+') &&
+        (line[pos + 1] == L' ' || line[pos + 1] == L'\t')) {
+        indentLevel = static_cast<int>(spaces / 2);
+        size_t start = pos + 2;
+        while (start < line.size() && (line[start] == L' ' || line[start] == L'\t')) ++start;
+        bodyOut = line.substr(start);
+        return true;
+    }
+    return false;
+}
+
+inline bool ParseOrderedListItem(const std::wstring& line, int& indentLevel,
+                                 std::wstring& prefixOut, std::wstring& bodyOut) {
+    size_t spaces = 0;
+    size_t pos = 0;
+    while (pos < line.size() && (line[pos] == L' ' || line[pos] == L'\t')) {
+        spaces += (line[pos] == L'\t' ? 2 : 1);
+        ++pos;
+    }
+    size_t digitStart = pos;
+    while (pos < line.size() && line[pos] >= L'0' && line[pos] <= L'9') ++pos;
+    if (pos > digitStart && pos + 1 < line.size() &&
+        (line[pos] == L'.' || line[pos] == L')') && line[pos + 1] == L' ') {
+        indentLevel = static_cast<int>(spaces / 2);
+        prefixOut = line.substr(digitStart, pos - digitStart + 1);
+        size_t start = pos + 2;
+        while (start < line.size() && line[start] == L' ') ++start;
+        bodyOut = line.substr(start);
+        return true;
+    }
+    return false;
+}
+
+inline std::wstring TrimLineSpaces(const std::wstring& line) {
+    size_t start = 0;
+    while (start < line.size() && (line[start] == L' ' || line[start] == L'\t')) ++start;
+    size_t end = line.size();
+    while (end > start && (line[end - 1] == L' ' || line[end - 1] == L'\t')) --end;
+    return line.substr(start, end - start);
+}
+
+inline std::wstring MarkdownToPlainText(const std::wstring& markdown, bool singleLine = false) {
+    std::vector<std::wstring> lines = SplitMarkdownLines(markdown);
+    std::wstring out;
+    bool inCodeFence = false;
+    bool prevBlank = true;
+
+    for (size_t idx = 0; idx < lines.size(); ++idx) {
+        std::wstring trimmed = TrimLineSpaces(lines[idx]);
+        if (trimmed.size() >= 3 && trimmed.compare(0, 3, L"```") == 0) {
+            inCodeFence = !inCodeFence;
+            continue;
+        }
+        if (trimmed.empty()) {
+            if (!singleLine && !out.empty() && !prevBlank) {
+                out += L"\r\n";
+                prevBlank = true;
+            }
+            continue;
+        }
+
+        std::wstring rendered;
+        if (inCodeFence) {
+            rendered = lines[idx];
+        } else if (IsHorizontalRuleLine(trimmed)) {
+            if (singleLine) continue;
+            rendered = L"---";
+        } else {
+            std::wstring headingBody;
+            std::wstring listBody;
+            std::wstring orderedPrefix;
+            int indent = 0;
+            if (ParseHeadingLevel(trimmed, headingBody) > 0) {
+                RenderInlineMarkdown(headingBody, false, nullptr, &rendered, nullptr);
+            } else if (trimmed[0] == L'>') {
+                size_t q = 1;
+                if (q < trimmed.size() && trimmed[q] == L' ') ++q;
+                RenderInlineMarkdown(trimmed.substr(q), false, nullptr, &rendered, nullptr);
+            } else if (ParseUnorderedListItem(lines[idx], indent, listBody)) {
+                if (!singleLine) rendered += L"\x2022 ";
+                RenderInlineMarkdown(listBody, false, nullptr, &rendered, nullptr);
+            } else if (ParseOrderedListItem(lines[idx], indent, orderedPrefix, listBody)) {
+                if (!singleLine) rendered += orderedPrefix + L" ";
+                RenderInlineMarkdown(listBody, false, nullptr, &rendered, nullptr);
+            } else {
+                RenderInlineMarkdown(trimmed, false, nullptr, &rendered, nullptr);
+            }
+        }
+
+        if (rendered.empty()) continue;
+        if (!out.empty()) {
+            if (singleLine) {
+                if (out.back() != L' ') out.push_back(L' ');
+            } else {
+                out += L"\r\n";
+            }
+        }
+        out += rendered;
+        prevBlank = false;
+    }
+
+    if (singleLine) {
+        std::wstring collapsed;
+        collapsed.reserve(out.size());
+        bool lastSpace = false;
+        for (wchar_t c : out) {
+            bool isSpace = (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n');
+            if (isSpace) {
+                if (!collapsed.empty() && !lastSpace) collapsed.push_back(L' ');
+                lastSpace = true;
+            } else {
+                collapsed.push_back(c);
+                lastSpace = false;
+            }
+        }
+        while (!collapsed.empty() && collapsed.back() == L' ') collapsed.pop_back();
+        return collapsed;
+    }
+    return out;
+}
+
+inline std::string MarkdownToRtf(const std::wstring& labelPrefix,
+                                 const std::wstring& markdown,
+                                 int baseHalfPt = 18,
+                                 std::vector<MarkdownLink>* outLinks = nullptr) {
+    if (outLinks) outLinks->clear();
+    char fsBuf[32];
+    std::snprintf(fsBuf, sizeof(fsBuf), "%d", baseHalfPt);
+    std::string rtf;
+    rtf.reserve(markdown.size() * 2 + 256);
+    rtf += "{\\rtf1\\ansi\\ansicpg1251\\deff0"
+           "{\\fonttbl{\\f0\\fswiss\\fcharset0 Tahoma;}{\\f1\\fmodern\\fcharset0 Courier New;}}"
+           "{\\colortbl;\\red0\\green0\\blue0;\\red0\\green102\\blue204;\\red96\\green96\\blue96;}"
+           "\\viewkind4\\uc1\\pard\\f0\\fs";
+    rtf += fsBuf;
+    rtf += "\\cf1 ";
+
+    std::vector<std::wstring> lines = SplitMarkdownLines(markdown);
+    size_t firstNonEmpty = lines.size();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (!TrimLineSpaces(lines[i]).empty()) {
+            firstNonEmpty = i;
+            break;
+        }
+    }
+
+    bool prefixInline = false;
+    if (!labelPrefix.empty()) {
+        if (firstNonEmpty < lines.size()) {
+            std::wstring firstTrimmed = TrimLineSpaces(lines[firstNonEmpty]);
+            std::wstring dummyBody, dummyPrefix;
+            int dummyIndent = 0;
+            bool startsWithBlock =
+                (firstTrimmed.size() >= 3 && firstTrimmed.compare(0, 3, L"```") == 0) ||
+                ParseHeadingLevel(firstTrimmed, dummyBody) > 0 ||
+                firstTrimmed[0] == L'>' ||
+                IsHorizontalRuleLine(firstTrimmed) ||
+                ParseUnorderedListItem(lines[firstNonEmpty], dummyIndent, dummyBody) ||
+                ParseOrderedListItem(lines[firstNonEmpty], dummyIndent, dummyPrefix, dummyBody);
+            prefixInline = !startsWithBlock;
+        }
+        AppendRtfEscaped(rtf, labelPrefix);
+        if (!prefixInline && firstNonEmpty < lines.size()) {
+            rtf += "\\par\\pard\\f0\\fs";
+            rtf += fsBuf;
+            rtf += "\\cf1 ";
+        }
+    }
+
+    bool inCodeFence = false;
+    bool firstBlockEmitted = false;
+    bool pendingParaGap = false;
+
+    auto startParagraph = [&](int leftIndentTwips, bool extraGap) {
+        if (firstBlockEmitted) {
+            rtf += "\\par";
+        }
+        if (firstBlockEmitted || !prefixInline) {
+            rtf += "\\pard\\f0\\fs";
+            rtf += fsBuf;
+            rtf += "\\cf1";
+            if (extraGap) rtf += "\\sb90";
+            if (leftIndentTwips > 0) {
+                char liBuf[32];
+                std::snprintf(liBuf, sizeof(liBuf), "\\li%d", leftIndentTwips);
+                rtf += liBuf;
+            }
+            rtf += " ";
+        }
+        firstBlockEmitted = true;
+        prefixInline = false;
+        pendingParaGap = false;
+    };
+
+    for (size_t idx = firstNonEmpty; idx < lines.size(); ++idx) {
+        std::wstring trimmed = TrimLineSpaces(lines[idx]);
+        if (trimmed.size() >= 3 && trimmed.compare(0, 3, L"```") == 0) {
+            inCodeFence = !inCodeFence;
+            if (inCodeFence && firstBlockEmitted) pendingParaGap = true;
+            else if (!inCodeFence) pendingParaGap = true;
+            continue;
+        }
+        if (trimmed.empty()) {
+            if (firstBlockEmitted) pendingParaGap = true;
+            continue;
+        }
+
+        if (inCodeFence) {
+            startParagraph(180, pendingParaGap);
+            rtf += "{\\f1 ";
+            AppendRtfEscaped(rtf, lines[idx]);
+            rtf += "}";
+            continue;
+        }
+
+        if (IsHorizontalRuleLine(trimmed)) {
+            startParagraph(0, pendingParaGap);
+            rtf += "{\\cf3 \\u8212?\\u8212?\\u8212?\\u8212?\\u8212?\\u8212?\\u8212?\\u8212?}";
+            pendingParaGap = true;
+            continue;
+        }
+
+        std::wstring headingBody;
+        int headingLevel = ParseHeadingLevel(trimmed, headingBody);
+        if (headingLevel > 0) {
+            startParagraph(0, firstBlockEmitted);
+            int hFs = headingLevel == 1 ? (baseHalfPt + 6)
+                    : (headingLevel == 2 ? (baseHalfPt + 3) : baseHalfPt);
+            char hBuf[32];
+            std::snprintf(hBuf, sizeof(hBuf), "{\\b\\fs%d ", hFs);
+            rtf += hBuf;
+            RenderInlineMarkdown(headingBody, true, &rtf, nullptr, outLinks);
+            rtf += "}";
+            pendingParaGap = true;
+            continue;
+        }
+
+        if (trimmed[0] == L'>') {
+            size_t q = 1;
+            if (q < trimmed.size() && trimmed[q] == L' ') ++q;
+            startParagraph(240, pendingParaGap);
+            rtf += "{\\i\\cf3 ";
+            RenderInlineMarkdown(trimmed.substr(q), true, &rtf, nullptr, outLinks);
+            rtf += "}";
+            continue;
+        }
+
+        std::wstring listBody;
+        int indentLevel = 0;
+        if (ParseUnorderedListItem(lines[idx], indentLevel, listBody)) {
+            startParagraph(180 + indentLevel * 180, pendingParaGap);
+            rtf += "\\u8226? ";
+            RenderInlineMarkdown(listBody, true, &rtf, nullptr, outLinks);
+            continue;
+        }
+
+        std::wstring orderedPrefix;
+        if (ParseOrderedListItem(lines[idx], indentLevel, orderedPrefix, listBody)) {
+            startParagraph(180 + indentLevel * 180, pendingParaGap);
+            AppendRtfEscaped(rtf, orderedPrefix);
+            rtf += " ";
+            RenderInlineMarkdown(listBody, true, &rtf, nullptr, outLinks);
+            continue;
+        }
+
+        // Normal paragraph line
+        startParagraph(0, pendingParaGap);
+        RenderInlineMarkdown(trimmed, true, &rtf, nullptr, outLinks);
+    }
+
+    rtf += "}";
+    return rtf;
+}

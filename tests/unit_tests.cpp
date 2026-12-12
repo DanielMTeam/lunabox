@@ -360,6 +360,62 @@ void TestPaginationHelpers() {
     EXPECT(emptyOffsets.empty());
 }
 
+void TestMarkdownConverters() {
+    EXPECT(ExtractLabelPrefix(L"Description: %s") == L"Description: ");
+    EXPECT(ExtractLabelPrefix(L"\x41E\x43F\x438\x441\x430\x43D\x438\x435: %s") ==
+           L"\x41E\x43F\x438\x441\x430\x43D\x438\x435: ");
+
+    EXPECT(IsSafeWebUrl(L"https://lunastore.app/"));
+    EXPECT(IsSafeWebUrl(L"http://example.com"));
+    EXPECT(!IsSafeWebUrl(L"javascript:alert(1)"));
+    EXPECT(!IsSafeWebUrl(L"file:///C:/Windows/win.ini"));
+
+    // Plain text single-line mode (for ListView column)
+    std::wstring sample = L"**VideoPad** — _fast_ editor for windows_xp.\n\n- **Feature 1**\n- [Site](https://lunastore.app)";
+    std::wstring plainOneLine = MarkdownToPlainText(sample, true);
+    EXPECT(plainOneLine.find(L"**") == std::wstring::npos);
+    EXPECT(plainOneLine.find(L"\n") == std::wstring::npos);
+    EXPECT(plainOneLine.find(L"VideoPad") != std::wstring::npos);
+    EXPECT(plainOneLine.find(L"windows_xp") != std::wstring::npos); // underscores inside word preserved
+    EXPECT(plainOneLine.find(L"Site") != std::wstring::npos);
+    EXPECT(plainOneLine.find(L"https://") == std::wstring::npos);
+
+    // Multi-line plain text keeps bullets and line breaks
+    std::wstring plainMulti = MarkdownToPlainText(L"# Title\n\n- Item A\n- Item B", false);
+    EXPECT(plainMulti.find(L"Title") != std::wstring::npos);
+    EXPECT(plainMulti.find(L"\x2022 Item A") != std::wstring::npos);
+    EXPECT(plainMulti.find(L"\x2022 Item B") != std::wstring::npos);
+
+    // Inline code preserves literal markdown markers
+    EXPECT(MarkdownToPlainText(L"Run `**raw**` now", true) == L"Run **raw** now");
+
+    // RTF output checks
+    std::vector<MarkdownLink> links;
+    std::string rtf = MarkdownToRtf(
+        L"Description: ",
+        L"**Bold** and *italic* and ***both*** and ~~old~~ and `code` on windows_xp.\n\n"
+        L"## Features\n- First item\n- [LunaStore](https://lunastore.app) and [Bad](javascript:void(0))\n"
+        L"> Quote line\n```\nint x = 1;\n```",
+        18, &links);
+    EXPECT(rtf.rfind("{\\rtf1", 0) == 0);
+    EXPECT(!rtf.empty() && rtf.back() == '}');
+    EXPECT(rtf.find("{\\b Bold}") != std::string::npos);
+    EXPECT(rtf.find("{\\i italic}") != std::string::npos);
+    EXPECT(rtf.find("{\\b\\i both}") != std::string::npos);
+    EXPECT(rtf.find("{\\strike old}") != std::string::npos);
+    EXPECT(rtf.find("{\\f1 code}") != std::string::npos);
+    EXPECT(rtf.find("windows_xp") != std::string::npos); // NOT italicized
+    EXPECT(rtf.find("\\u8226? First item") != std::string::npos);
+    EXPECT(rtf.find("HYPERLINK \"https://lunastore.app\"") != std::string::npos);
+    EXPECT(rtf.find("javascript:") == std::string::npos);
+    EXPECT(links.size() == 1 && links[0].label == L"LunaStore" && links[0].url == L"https://lunastore.app");
+
+    // Cyrillic Unicode escaping in RTF
+    std::string ruRtf = MarkdownToRtf(L"\x41E\x43F\x438\x441\x430\x43D\x438\x435: ",
+                                      L"**\x41F\x440\x438\x432\x435\x442**", 18);
+    EXPECT(ruRtf.find("{\\b \\u1055?") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -371,6 +427,7 @@ int main() {
     TestGitHubReleaseParserAndSha256();
     TestPlatformDetectionAndFiltering();
     TestPaginationHelpers();
+    TestMarkdownConverters();
 
     std::printf("LunaBox unit tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
