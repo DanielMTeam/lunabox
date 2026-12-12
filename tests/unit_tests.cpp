@@ -1,0 +1,266 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "../src/core_helpers.hpp"
+#include "../src/translations.hpp"
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+void Check(bool condition, const char* expr, int line) {
+    if (condition) {
+        ++g_passed;
+    } else {
+        ++g_failed;
+        std::fprintf(stderr, "FAIL [line %d]: %s\n", line, expr);
+    }
+}
+
+#define EXPECT(cond) Check((cond), #cond, __LINE__)
+
+void AppendLe16(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+}
+
+void AppendLe32(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+}
+
+void AppendCentralDirEntry(std::vector<uint8_t>& cd,
+                           const std::string& name,
+                           uint32_t uncompressedSize,
+                           uint16_t flags = 0) {
+    AppendLe32(cd, 0x02014b50U); // signature
+    AppendLe16(cd, 20);          // version made by
+    AppendLe16(cd, 20);          // version needed
+    AppendLe16(cd, flags);       // general purpose bit flag
+    AppendLe16(cd, 8);           // compression method (deflate)
+    AppendLe16(cd, 0);           // mod time
+    AppendLe16(cd, 0);           // mod date
+    AppendLe32(cd, 0);           // crc32
+    AppendLe32(cd, uncompressedSize); // compressed size
+    AppendLe32(cd, uncompressedSize); // uncompressed size
+    AppendLe16(cd, static_cast<uint16_t>(name.size()));
+    AppendLe16(cd, 0);           // extra len
+    AppendLe16(cd, 0);           // comment len
+    AppendLe16(cd, 0);           // disk number
+    AppendLe16(cd, 0);           // internal attr
+    AppendLe32(cd, 0);           // external attr
+    AppendLe32(cd, 0);           // local header offset
+    cd.insert(cd.end(), name.begin(), name.end());
+}
+
+std::wstring DecodeAsciiName(const char* raw, size_t len, bool) {
+    std::wstring out;
+    out.reserve(len);
+    for (size_t i = 0; i < len; ++i)
+        out.push_back(static_cast<unsigned char>(raw[i]));
+    return out;
+}
+
+std::vector<std::wstring> ExtractFormatSpecifiers(const wchar_t* text) {
+    std::vector<std::wstring> specs;
+    for (size_t i = 0; text[i] != L'\0'; ++i) {
+        if (text[i] != L'%') continue;
+        if (text[i + 1] == L'%') {
+            ++i;
+            continue;
+        }
+        std::wstring spec(1, L'%');
+        ++i;
+        while (text[i] == L'l' || text[i] == L'h' || text[i] == L'0' ||
+               (text[i] >= L'1' && text[i] <= L'9') || text[i] == L'.') {
+            spec.push_back(text[i]);
+            ++i;
+        }
+        if (text[i] != L'\0') spec.push_back(text[i]);
+        specs.push_back(spec);
+    }
+    return specs;
+}
+
+void TestJsonNullHandlingAndNestedObjects() {
+    // Regression test for API v3 where version/icon_url/description/lunabox_manifest can be null,
+    // and nested user/platforms/categories objects also have id/description/icon_url keys.
+    const std::wstring v3AppsPage =
+        L"{\"count\":2,\"next\":\"https://api.lunastore.app/v3/apps/?limit=2&offset=2\","
+        L"\"previous\":null,\"results\":["
+        L"{\"id\":938,\"title\":\"CoolPlayer\",\"description\":null,"
+        L"\"screenshot_urls\":[],\"icon_url\":null,"
+        L"\"user\":{\"id\":513,\"username\":\"robman\",\"description\":\"nested user desc\"},"
+        L"\"version\":null,"
+        L"\"platforms\":[{\"id\":1,\"code\":\"windows_xp\",\"name\":\"Windows XP\"}],"
+        L"\"categories\":[{\"id\":3,\"name\":\"Multimedia\",\"icon_url\":\"https://lunastore.app/cat.png\"}]},"
+        L"{\"id\":42,\"title\":\"7-Zip\",\"description\":\"Line1\\nLine2\\t\\\"quoted\\\"\","
+        L"\"screenshot_urls\":[\"https://spire.lunastore.app/s1.png\",\"https://spire.lunastore.app/s2.png\"],"
+        L"\"icon_url\":\"https://spire.lunastore.app/icon.png\","
+        L"\"user\":{\"id\":20,\"username\":\"mryoshi\",\"description\":\"u\"},"
+        L"\"version\":\"26.06\","
+        L"\"platforms\":[{\"id\":1,\"code\":\"windows_xp\",\"name\":\"Windows XP\"}],"
+        L"\"categories\":[{\"id\":2,\"name\":\"Utilities\",\"icon_url\":\"https://lunastore.app/util.png\"}]}"
+        L"]}";
+
+    EXPECT(PageHasNext(v3AppsPage));
+    EXPECT(!PageHasNext(L"{\"count\":1,\"next\":null,\"previous\":null,\"results\":[]}"));
+    EXPECT(!PageHasNext(L"{\"count\":1,\"next\":   null,\"results\":[]}"));
+
+    std::vector<AppRow> apps = ParseApps(v3AppsPage);
+    EXPECT(apps.size() == 2);
+    if (apps.size() == 2) {
+        EXPECT(apps[0].id == 938);
+        EXPECT(apps[0].name == L"CoolPlayer");
+        EXPECT(apps[0].version.empty());     // must NOT grab "platforms"
+        EXPECT(apps[0].iconUrl.empty());     // must NOT grab category icon_url
+        EXPECT(apps[0].description.empty()); // must NOT grab user description
+        EXPECT(apps[0].screenshotUrls.empty());
+
+        EXPECT(apps[1].id == 42);
+        EXPECT(apps[1].name == L"7-Zip");
+        EXPECT(apps[1].version == L"26.06");
+        EXPECT(apps[1].description == L"Line1\nLine2\t\"quoted\"");
+        EXPECT(apps[1].iconUrl == L"https://spire.lunastore.app/icon.png");
+        EXPECT(apps[1].screenshotUrls.size() == 2);
+        EXPECT(apps[1].screenshotUrls[0] == L"https://spire.lunastore.app/s1.png");
+        EXPECT(apps[1].screenshotUrls[1] == L"https://spire.lunastore.app/s2.png");
+    }
+
+    // Multi-page concatenation test
+    std::wstring multiPage =
+        L"{\"count\":2,\"next\":\"https://api.lunastore.app/v3/apps/?offset=1\",\"results\":["
+        L"{\"id\":1,\"title\":\"First\",\"version\":\"1.0\",\"description\":\"A\",\"screenshot_urls\":[],\"icon_url\":null}]}"
+        L"{\"count\":2,\"next\":null,\"results\":["
+        L"{\"id\":2,\"title\":\"Second\",\"version\":\"2.0\",\"description\":\"B\",\"screenshot_urls\":[],\"icon_url\":null}]}";
+    std::vector<AppRow> multiApps = ParseApps(multiPage);
+    EXPECT(multiApps.size() == 2);
+    EXPECT(multiApps[0].id == 1 && multiApps[1].id == 2);
+}
+
+void TestCategoriesAndDistributions() {
+    const std::wstring v3Categories =
+        L"{\"count\":2,\"next\":null,\"previous\":null,\"results\":["
+        L"{\"id\":9,\"name\":\"Editor's choice\",\"description\":\"Top\",\"icon_url\":\"https://lunastore.app/top.png\",\"banner_url\":null},"
+        L"{\"id\":16,\"name\":\"System\",\"description\":\"Sys\",\"icon_url\":null,\"banner_url\":null}"
+        L"]}";
+    std::vector<CategoryRow> cats = ParseCategories(v3Categories);
+    EXPECT(cats.size() == 2);
+    if (cats.size() == 2) {
+        EXPECT(cats[0].id == 9);
+        EXPECT(cats[0].name == L"Editor's choice");
+        EXPECT(cats[0].iconUrl == L"https://lunastore.app/top.png");
+        EXPECT(cats[1].id == 16);
+        EXPECT(cats[1].name == L"System");
+        EXPECT(cats[1].iconUrl.empty());
+    }
+
+    // First distribution has download_url: null; second has a real download_url and null manifest.
+    const std::wstring v3Dists =
+        L"{\"count\":2,\"next\":null,\"previous\":null,\"results\":["
+        L"{\"id\":100,\"app\":403,\"version\":\"2.0\",\"download_url\":null,\"has_download\":false,"
+        L"\"lunabox_manifest\":null,\"platform\":{\"id\":1,\"code\":\"windows_xp\"}},"
+        L"{\"id\":4760,\"app\":403,\"version\":\"1.0\","
+        L"\"download_url\":\"https://api.lunastore.app/v3/distributions/4760/download/\","
+        L"\"has_download\":true,\"lunabox_manifest\":null,\"platform\":{\"id\":1,\"code\":\"windows_xp\"}}"
+        L"]}";
+    std::wstring dist = FirstDownloadableDistribution(v3Dists);
+    EXPECT(!dist.empty());
+    EXPECT(JsonInteger(dist, L"id") == 4760);
+    EXPECT(JsonString(dist, L"version") == L"1.0");
+    EXPECT(JsonString(dist, L"download_url") == L"https://api.lunastore.app/v3/distributions/4760/download/");
+    EXPECT(JsonObject(dist, L"lunabox_manifest").empty()); // must NOT skip null and grab "platform"
+}
+
+void TestSafeArchivePathAndZipResolver() {
+    std::wstring p1 = L"OldYM-Desktop/OldYM.exe";
+    EXPECT(SafeArchivePath(p1) && p1 == L"OldYM-Desktop\\OldYM.exe");
+
+    std::wstring bad1 = L"../evil.exe";
+    std::wstring bad2 = L"sub/../../evil.exe";
+    std::wstring bad3 = L"/absolute/evil.exe";
+    std::wstring bad4 = L"C:\\Windows\\evil.exe";
+    std::wstring bad5 = L"";
+    EXPECT(!SafeArchivePath(bad1));
+    EXPECT(!SafeArchivePath(bad2));
+    EXPECT(!SafeArchivePath(bad3));
+    EXPECT(!SafeArchivePath(bad4));
+    EXPECT(!SafeArchivePath(bad5));
+
+    // Build synthetic ZIP Central Directory matching the OldYM bug:
+    // Manifest says "OldYM-Desktop/OldYM.exe", but ZIP has "OldYM.exe" at root.
+    std::vector<uint8_t> cd;
+    AppendCentralDirEntry(cd, "assets/", 0);
+    AppendCentralDirEntry(cd, "assets/oldym.ico", 1024);
+    AppendCentralDirEntry(cd, "../zipslip.exe", 999);
+    AppendCentralDirEntry(cd, "OldYM.exe", 512000, 0x0800);
+    AppendCentralDirEntry(cd, "lib/helper.exe", 12000);
+
+    std::vector<ZipFileEntry> entries =
+        ParseZipCentralDirectory(cd.data(), cd.size(), 5, DecodeAsciiName);
+    // Directory entry ("assets/") and Zip Slip ("../zipslip.exe") must be filtered out.
+    EXPECT(entries.size() == 3);
+    EXPECT(entries[1].path == L"OldYM.exe" && entries[1].uncompressedSize == 512000);
+
+    // Mismatched folder in manifest resolves cleanly to root OldYM.exe
+    EXPECT(ResolveZipExecutable(entries, L"OldYM-Desktop\\OldYM.exe") == L"OldYM.exe");
+    // Exact match still wins
+    EXPECT(ResolveZipExecutable(entries, L"lib\\helper.exe") == L"lib\\helper.exe");
+    // Unknown name falls back to shallowest .exe
+    EXPECT(ResolveZipExecutable(entries, L"nonexistent.exe") == L"OldYM.exe");
+}
+
+void TestVersionsAndFormatters() {
+    EXPECT(CompareVersions(L"1.0", L"1.0.0") == 0);
+    EXPECT(CompareVersions(L"1.0.0", L"1.0.1") < 0);
+    EXPECT(CompareVersions(L"2.10", L"2.2") > 0);
+    EXPECT(CompareVersions(L"v2025.09.28", L"v2026.01.01") < 0);
+
+    EXPECT(FormatByteSize(512) == L"512 B");
+    EXPECT(FormatByteSize(2048) == L"2.0 KB");
+    EXPECT(FormatByteSize(1024ULL * 1024ULL) == L"1.00 MB");
+    EXPECT(FormatTransferSpeed(0.0) == L"0 B/s");
+    EXPECT(FormatTransferSpeed(2048.0) == L"2.0 KB/s");
+    EXPECT(FormatEtaSeconds(5) == L"00:05");
+    EXPECT(FormatEtaSeconds(125) == L"02:05");
+    EXPECT(FormatEtaSeconds(3661) == L"1:01:01");
+}
+
+void TestTranslationsIntegrity() {
+    const wchar_t* langs[] = {L"en", L"ru", L"ua", L"be", L"kk"};
+    for (int id = 0; id < l10n::STR_COUNT; ++id) {
+        l10n::SetLanguage(L"en");
+        const wchar_t* enText = l10n::Tr(static_cast<l10n::StringId>(id));
+        EXPECT(enText != nullptr && enText[0] != L'\0');
+        std::vector<std::wstring> enSpecs = ExtractFormatSpecifiers(enText);
+
+        for (const wchar_t* lang : langs) {
+            l10n::SetLanguage(lang);
+            const wchar_t* text = l10n::Tr(static_cast<l10n::StringId>(id));
+            EXPECT(text != nullptr && text[0] != L'\0');
+            std::vector<std::wstring> specs = ExtractFormatSpecifiers(text);
+            EXPECT(specs == enSpecs);
+        }
+    }
+    l10n::SetLanguage(L"en");
+}
+
+} // namespace
+
+int main() {
+    TestJsonNullHandlingAndNestedObjects();
+    TestCategoriesAndDistributions();
+    TestSafeArchivePathAndZipResolver();
+    TestVersionsAndFormatters();
+    TestTranslationsIntegrity();
+
+    std::printf("LunaBox unit tests: %d passed, %d failed\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

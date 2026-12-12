@@ -19,6 +19,7 @@
 #include <cstring>
 #include <shlwapi.h>
 
+#include "core_helpers.hpp"
 #include "net.hpp"
 #include "res.hpp"
 #include "resource.h"
@@ -448,17 +449,6 @@ static VOID WINAPI ApplyIconList(HWND TreeHandle) {
     TreeView_SetImageList(TreeHandle, g_hTreeImageList, TVSIL_NORMAL);
 }
 
-struct AppRow {
-    int id;
-    std::wstring name;
-    std::wstring version;
-    std::wstring description;
-    std::wstring manifest;
-    std::vector<std::wstring> screenshotUrls;
-    std::wstring iconUrl;
-    std::wstring iconPath;
-};
-
 struct InstalledApp {
     std::wstring name;
     std::wstring version;
@@ -490,13 +480,6 @@ struct AppVersionMessage {
     std::wstring version;
 };
 
-struct CategoryRow {
-    int id;
-    std::wstring name;
-    std::wstring iconUrl;
-    std::wstring iconPath;
-};
-
 struct CategoriesLoadedMessage {
     std::vector<CategoryRow> categories;
 };
@@ -515,138 +498,6 @@ static std::map<int, INT> g_SelectedImageIndices;
 static bool IsAppSelected(int appId) {
     return std::find(g_SelectedAppIds.begin(), g_SelectedAppIds.end(), appId) !=
            g_SelectedAppIds.end();
-}
-
-static size_t SkipJsonWhitespace(const std::wstring& text, size_t position) {
-    while (position < text.size() &&
-           (text[position] == L' ' || text[position] == L'\t' ||
-            text[position] == L'\r' || text[position] == L'\n'))
-        ++position;
-    return position;
-}
-
-static size_t MatchJsonBrace(const std::wstring& json, size_t open);
-
-static std::wstring JsonString(const std::wstring& object, const wchar_t* key) {
-    std::wstring marker = L"\"" + std::wstring(key) + L"\"";
-    size_t keyPos = object.find(marker);
-    if (keyPos == std::wstring::npos) return L"";
-    size_t colon = object.find(L':', keyPos + marker.size());
-    if (colon == std::wstring::npos) return L"";
-    size_t start = SkipJsonWhitespace(object, colon + 1);
-    if (start >= object.size() || object[start] != L'\"') return L"";
-    std::wstring value;
-    bool escaped = false;
-    for (size_t i = start + 1; i < object.size(); ++i) {
-        wchar_t c = object[i];
-        if (escaped) {
-            if (c == L'n') value += L'\n';
-            else if (c == L'r') value += L'\r';
-            else if (c == L't') value += L'\t';
-            else value += c;
-            escaped = false;
-        } else if (c == L'\\') {
-            escaped = true;
-        } else if (c == L'\"') {
-            break;
-        } else {
-            value += c;
-        }
-    }
-    return value;
-}
-
-static std::vector<std::wstring> JsonArrayStrings(const std::wstring& object, const wchar_t* key) {
-    std::vector<std::wstring> values;
-    std::wstring marker = L"\"" + std::wstring(key) + L"\"";
-    size_t keyPos = object.find(marker);
-    if (keyPos == std::wstring::npos) return values;
-    size_t colon = object.find(L':', keyPos + marker.size());
-    if (colon == std::wstring::npos) return values;
-    size_t open = SkipJsonWhitespace(object, colon + 1);
-    if (open >= object.size() || object[open] != L'[') return values;
-    size_t close = MatchJsonBrace(object, open);
-    if (close == std::wstring::npos) return values;
-    size_t position = open + 1;
-    while ((position = object.find(L'\"', position)) != std::wstring::npos && position < close) {
-        size_t end = object.find(L'\"', position + 1);
-        if (end == std::wstring::npos || end > close) break;
-        values.push_back(object.substr(position + 1, end - position - 1));
-        position = end + 1;
-    }
-    return values;
-}
-
-static int JsonInteger(const std::wstring& object, const wchar_t* key) {
-    std::wstring marker = L"\"" + std::wstring(key) + L"\"";
-    size_t keyPos = object.find(marker);
-    size_t colon = keyPos == std::wstring::npos ? std::wstring::npos : object.find(L':', keyPos + marker.size());
-    return colon == std::wstring::npos ? 0 : _wtoi(object.c_str() + colon + 1);
-}
-
-static size_t MatchJsonBrace(const std::wstring& json, size_t open) {
-    int depth = 0;
-    bool inString = false;
-    bool escaped = false;
-    for (size_t i = open; i < json.size(); ++i) {
-        wchar_t c = json[i];
-        if (inString) {
-            if (escaped) escaped = false;
-            else if (c == L'\\') escaped = true;
-            else if (c == L'"') inString = false;
-        } else if (c == L'"') {
-            inString = true;
-        } else if (c == L'{' || c == L'[') {
-            ++depth;
-        } else if (c == L'}' || c == L']') {
-            --depth;
-            if (depth == 0) return i;
-        }
-    }
-    return std::wstring::npos;
-}
-
-static std::wstring JsonObject(const std::wstring& object, const wchar_t* key) {
-    std::wstring marker = L"\"" + std::wstring(key) + L"\"";
-    size_t keyPos = object.find(marker);
-    if (keyPos == std::wstring::npos) return L"";
-    size_t colon = object.find(L':', keyPos + marker.size());
-    if (colon == std::wstring::npos) return L"";
-    size_t open = SkipJsonWhitespace(object, colon + 1);
-    if (open >= object.size() || object[open] != L'{') return L"";
-    size_t close = MatchJsonBrace(object, open);
-    return close == std::wstring::npos ? L"" : object.substr(open, close - open + 1);
-}
-
-static std::vector<AppRow> ParseApps(const std::wstring& json) {
-    std::vector<AppRow> apps;
-    size_t searchPos = 0;
-    while ((searchPos = json.find(L"\"results\"", searchPos)) != std::wstring::npos) {
-        size_t arrayOpen = json.find(L'[', searchPos + 9);
-        if (arrayOpen == std::wstring::npos) break;
-        size_t arrayClose = MatchJsonBrace(json, arrayOpen);
-        if (arrayClose == std::wstring::npos) break;
-        size_t position = arrayOpen + 1;
-        while (position < arrayClose) {
-            size_t begin = json.find(L'{', position);
-            if (begin == std::wstring::npos || begin >= arrayClose) break;
-            size_t end = MatchJsonBrace(json, begin);
-            if (end == std::wstring::npos || end > arrayClose) break;
-            std::wstring object = json.substr(begin, end - begin + 1);
-            AppRow app;
-            app.id = JsonInteger(object, L"id");
-            app.name = JsonString(object, L"title");
-            app.version = JsonString(object, L"version");
-            app.description = JsonString(object, L"description");
-            app.manifest = JsonObject(object, L"lunabox_manifest");
-            app.screenshotUrls = JsonArrayStrings(object, L"screenshot_urls");
-            app.iconUrl = JsonString(object, L"icon_url");
-            if (app.id && !app.name.empty()) apps.push_back(app);
-            position = end + 1;
-        }
-        searchPos = arrayClose + 1;
-    }
-    return apps;
 }
 
 static std::wstring CachePath();
@@ -978,15 +829,6 @@ static bool DownloadAsset(const std::wstring& sourceUrl, const std::wstring& pat
     return lunacompanion::HttpsDownload(url, path, L"");
 }
 
-static bool PageHasNext(const std::wstring& page) {
-    size_t key = page.find(L"\"next\"");
-    if (key == std::wstring::npos) return false;
-    size_t colon = page.find(L':', key);
-    if (colon == std::wstring::npos) return false;
-    size_t position = SkipJsonWhitespace(page, colon + 1);
-    return position < page.size() && page[position] != L'n';
-}
-
 static bool FetchAllPages(const std::wstring& baseUrl, std::wstring& response) {
     const int pageSize = 100;
     const wchar_t separator = baseUrl.find(L'?') == std::wstring::npos ? L'?' : L'&';
@@ -1002,33 +844,6 @@ static bool FetchAllPages(const std::wstring& baseUrl, std::wstring& response) {
         if (!PageHasNext(page)) break;
     }
     return fetchedAny;
-}
-
-static std::vector<CategoryRow> ParseCategories(const std::wstring& json) {
-    std::vector<CategoryRow> categories;
-    size_t searchPos = 0;
-    while ((searchPos = json.find(L"\"results\"", searchPos)) != std::wstring::npos) {
-        size_t arrayOpen = json.find(L'[', searchPos + 9);
-        if (arrayOpen == std::wstring::npos) break;
-        size_t arrayClose = MatchJsonBrace(json, arrayOpen);
-        if (arrayClose == std::wstring::npos) break;
-        size_t position = arrayOpen + 1;
-        while (position < arrayClose) {
-            size_t begin = json.find(L'{', position);
-            if (begin == std::wstring::npos || begin >= arrayClose) break;
-            size_t end = MatchJsonBrace(json, begin);
-            if (end == std::wstring::npos || end > arrayClose) break;
-            std::wstring object = json.substr(begin, end - begin + 1);
-            CategoryRow category;
-            category.id = JsonInteger(object, L"id");
-            category.name = JsonString(object, L"name");
-            category.iconUrl = JsonString(object, L"icon_url");
-            if (category.id && !category.name.empty()) categories.push_back(category);
-            position = end + 1;
-        }
-        searchPos = arrayClose + 1;
-    }
-    return categories;
 }
 
 struct CategoriesLoadContext {
@@ -2167,46 +1982,6 @@ static IDispatch* ShellNamespace(IDispatch* shell, const std::wstring& path) {
     return folder;
 }
 
-static bool SafeArchivePath(std::wstring& path) {
-    for (wchar_t& character : path)
-        if (character == L'/') character = L'\\';
-    if (path.empty() || path[0] == L'\\' || path.find(L':') != std::wstring::npos)
-        return false;
-    size_t start = 0;
-    while (start < path.size()) {
-        size_t end = path.find(L'\\', start);
-        std::wstring part = path.substr(start, end == std::wstring::npos ? end : end - start);
-        if (part == L"..") return false;
-        if (end == std::wstring::npos) break;
-        start = end + 1;
-    }
-    return true;
-}
-
-struct ZipFileEntry {
-    std::wstring path;
-    unsigned long long uncompressedSize;
-};
-
-static WORD ReadLe16(const BYTE* p) {
-    return (WORD)((WORD)p[0] | ((WORD)p[1] << 8));
-}
-
-static DWORD ReadLe32(const BYTE* p) {
-    return (DWORD)p[0] | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | ((DWORD)p[3] << 24);
-}
-
-static std::wstring PathBasename(const std::wstring& path) {
-    size_t slash = path.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? path : path.substr(slash + 1);
-}
-
-static bool EndsWithNoCase(const std::wstring& value, const wchar_t* suffix) {
-    size_t suffixLen = wcslen(suffix);
-    if (value.size() < suffixLen) return false;
-    return _wcsicmp(value.c_str() + value.size() - suffixLen, suffix) == 0;
-}
-
 static std::vector<ZipFileEntry> ReadZipEntries(const std::wstring& archivePath) {
     std::vector<ZipFileEntry> entries;
     HANDLE file = CreateFileW(archivePath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
@@ -2268,67 +2043,15 @@ static std::vector<ZipFileEntry> ReadZipEntries(const std::wstring& archivePath)
     }
     CloseHandle(file);
 
-    DWORD pos = 0;
-    for (WORD idx = 0; idx < totalEntries && pos + 46 <= cdSize; ++idx) {
-        if (ReadLe32(cd.data() + pos) != 0x02014b50U) break;
-        WORD flags = ReadLe16(cd.data() + pos + 8);
-        DWORD uncompSize = ReadLe32(cd.data() + pos + 24);
-        WORD nameLen = ReadLe16(cd.data() + pos + 28);
-        WORD extraLen = ReadLe16(cd.data() + pos + 30);
-        WORD commentLen = ReadLe16(cd.data() + pos + 32);
-        if (pos + 46U + nameLen + extraLen + commentLen > cdSize) break;
-
-        if (nameLen > 0) {
-            const char* rawName = reinterpret_cast<const char*>(cd.data() + pos + 46);
-            if (rawName[nameLen - 1] != '/' && rawName[nameLen - 1] != '\\') {
-                UINT cp = (flags & 0x0800U) ? CP_UTF8 : CP_OEMCP;
-                int wlen = MultiByteToWideChar(cp, 0, rawName, nameLen, NULL, 0);
-                if (wlen > 0) {
-                    std::wstring wname(wlen, L'\0');
-                    MultiByteToWideChar(cp, 0, rawName, nameLen, &wname[0], wlen);
-                    if (SafeArchivePath(wname)) {
-                        entries.push_back(ZipFileEntry{wname, (unsigned long long)uncompSize});
-                    }
-                }
-            }
-        }
-        pos += 46U + nameLen + extraLen + commentLen;
-    }
-    return entries;
-}
-
-static std::wstring ResolveZipExecutable(const std::vector<ZipFileEntry>& entries,
-                                         const std::wstring& requestedPath) {
-    if (entries.empty()) return requestedPath;
-    for (const ZipFileEntry& e : entries) {
-        if (_wcsicmp(e.path.c_str(), requestedPath.c_str()) == 0)
-            return e.path;
-    }
-    std::wstring reqBase = PathBasename(requestedPath);
-    std::wstring bestMatch;
-    for (const ZipFileEntry& e : entries) {
-        if (_wcsicmp(PathBasename(e.path).c_str(), reqBase.c_str()) == 0) {
-            if (bestMatch.empty() || e.path.size() < bestMatch.size())
-                bestMatch = e.path;
-        }
-    }
-    if (!bestMatch.empty()) return bestMatch;
-
-    for (const ZipFileEntry& e : entries) {
-        if (EndsWithNoCase(e.path, L".exe")) {
-            if (bestMatch.empty() || e.path.size() < bestMatch.size())
-                bestMatch = e.path;
-        }
-    }
-    if (!bestMatch.empty()) return bestMatch;
-
-    for (const ZipFileEntry& e : entries) {
-        if (EndsWithNoCase(e.path, L".msi")) {
-            if (bestMatch.empty() || e.path.size() < bestMatch.size())
-                bestMatch = e.path;
-        }
-    }
-    return bestMatch.empty() ? requestedPath : bestMatch;
+    return ParseZipCentralDirectory(cd.data(), cd.size(), totalEntries,
+        [](const char* rawName, size_t nameLen, bool isUtf8) -> std::wstring {
+            UINT cp = isUtf8 ? CP_UTF8 : CP_OEMCP;
+            int wlen = MultiByteToWideChar(cp, 0, rawName, (int)nameLen, NULL, 0);
+            if (wlen <= 0) return L"";
+            std::wstring wname(wlen, L'\0');
+            MultiByteToWideChar(cp, 0, rawName, (int)nameLen, &wname[0], wlen);
+            return wname;
+        });
 }
 
 static bool FileExtractedWithSize(const std::wstring& fullPath, unsigned long long minSize) {
@@ -2542,37 +2265,6 @@ struct InstallProgressUpdate {
     DWORD stalledSeconds;
     bool finished;
 };
-
-static std::wstring FormatByteSize(unsigned long long bytes) {
-    wchar_t buf[64];
-    if (bytes < 1024ULL) {
-        swprintf(buf, ARRAYSIZE(buf), L"%llu B", bytes);
-    } else if (bytes < 1024ULL * 1024ULL) {
-        swprintf(buf, ARRAYSIZE(buf), L"%.1f KB", (double)bytes / 1024.0);
-    } else if (bytes < 1024ULL * 1024ULL * 1024ULL) {
-        swprintf(buf, ARRAYSIZE(buf), L"%.2f MB", (double)bytes / (1024.0 * 1024.0));
-    } else {
-        swprintf(buf, ARRAYSIZE(buf), L"%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
-    }
-    return buf;
-}
-
-static std::wstring FormatTransferSpeed(double bytesPerSec) {
-    if (bytesPerSec < 1.0) return L"0 B/s";
-    return FormatByteSize((unsigned long long)bytesPerSec) + L"/s";
-}
-
-static std::wstring FormatEtaSeconds(unsigned long long seconds) {
-    wchar_t buf[64];
-    unsigned long long hours = seconds / 3600ULL;
-    unsigned long long minutes = (seconds % 3600ULL) / 60ULL;
-    unsigned long long secs = seconds % 60ULL;
-    if (hours > 0)
-        swprintf(buf, ARRAYSIZE(buf), L"%llu:%02llu:%02llu", hours, minutes, secs);
-    else
-        swprintf(buf, ARRAYSIZE(buf), L"%02llu:%02llu", minutes, secs);
-    return buf;
-}
 
 static std::wstring CurrentLogTimestamp() {
     SYSTEMTIME st;
@@ -3001,56 +2693,6 @@ static bool InstallDownloadCallback(const lunacompanion::DownloadProgress& progr
     u->finished = false;
     PostInstallProgress(tracker->window, u);
     return InterlockedExchangeAdd(&g_InstallCancelRequested, 0) == 0;
-}
-
-static int CompareVersions(const std::wstring& left, const std::wstring& right) {
-    std::vector<unsigned long> leftParts;
-    std::vector<unsigned long> rightParts;
-    const std::wstring* versions[] = {&left, &right};
-    std::vector<unsigned long>* outputs[] = {&leftParts, &rightParts};
-    for (int versionIndex = 0; versionIndex < 2; ++versionIndex) {
-        const std::wstring& version = *versions[versionIndex];
-        size_t position = 0;
-        while (position < version.size()) {
-            while (position < version.size() && (version[position] < L'0' || version[position] > L'9'))
-                ++position;
-            if (position == version.size()) break;
-            unsigned long part = 0;
-            while (position < version.size() && version[position] >= L'0' && version[position] <= L'9') {
-                part = part * 10 + (unsigned long)(version[position] - L'0');
-                ++position;
-            }
-            outputs[versionIndex]->push_back(part);
-        }
-    }
-    size_t count = std::max(leftParts.size(), rightParts.size());
-    for (size_t index = 0; index < count; ++index) {
-        unsigned long leftPart = index < leftParts.size() ? leftParts[index] : 0;
-        unsigned long rightPart = index < rightParts.size() ? rightParts[index] : 0;
-        if (leftPart < rightPart) return -1;
-        if (leftPart > rightPart) return 1;
-    }
-    return 0;
-}
-
-static std::wstring FirstDownloadableDistribution(const std::wstring& json) {
-    size_t resultsPos = json.find(L"\"results\"");
-    if (resultsPos == std::wstring::npos) return L"";
-    size_t arrayOpen = json.find(L'[', resultsPos + 9);
-    if (arrayOpen == std::wstring::npos) return L"";
-    size_t arrayClose = MatchJsonBrace(json, arrayOpen);
-    if (arrayClose == std::wstring::npos) return L"";
-    size_t position = arrayOpen + 1;
-    while (position < arrayClose) {
-        size_t begin = json.find(L'{', position);
-        if (begin == std::wstring::npos || begin >= arrayClose) break;
-        size_t end = MatchJsonBrace(json, begin);
-        if (end == std::wstring::npos || end > arrayClose) break;
-        std::wstring item = json.substr(begin, end - begin + 1);
-        if (!JsonString(item, L"download_url").empty()) return item;
-        position = end + 1;
-    }
-    return L"";
 }
 
 static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, HWND window,

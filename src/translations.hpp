@@ -1,6 +1,8 @@
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <string>
 
 // User-facing strings for the whole application. Every piece of UI text is
@@ -708,6 +710,7 @@ inline const wchar_t* Tr(StringId id) {
     return text ? text : L"";
 }
 
+#ifdef _WIN32
 // Reads the language previously saved by Settings and activates it.
 inline std::wstring StoredLanguage() {
     wchar_t language[16] = L"en";
@@ -730,5 +733,6 @@ inline std::wstring StoredLanguage() {
 inline void LoadStoredLanguage() {
     SetLanguage(StoredLanguage());
 }
+#endif
 
 } // namespace l10n

@@ -10,4 +10,7 @@ l-test: fullbuild
 test: fullbuild
 	lunabox.exe
 
+unit-test:
+	g++ -std=c++20 -O2 -Wall -Wextra -Werror ../tests/unit_tests.cpp -o ../tests/unit_tests && ../tests/unit_tests
+
 fullbuild: buildres build
