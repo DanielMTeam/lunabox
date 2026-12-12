@@ -3702,6 +3702,7 @@ static VOID WINAPI Reposition(HWND WindowHandle) {
 
     if (Width < MinTree + SplitterSz + MinRight) Width = MinTree + SplitterSz + MinRight;
 
+    if (g_TreeWidth == 0) g_TreeWidth = ScaleDpi(220);
     if (g_TreeWidth < MinTree) g_TreeWidth = MinTree;
     if (g_TreeWidth > Width - MinRight) g_TreeWidth = Width - MinRight;
 
