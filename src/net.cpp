@@ -15,7 +15,6 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -153,7 +152,8 @@ void InitLocks() {
 }
 
 SSL_CTX* g_ctx = nullptr;
-std::once_flag g_init_once;
+// 0 = uninitialized, 1 = initializing, 2 = initialized
+volatile LONG g_init_state = 0;
 
 bool LoadCaBundle(SSL_CTX* ctx) {
     HMODULE module = GetModuleHandleW(nullptr);
@@ -205,13 +205,39 @@ void InitOnce() {
 }
 
 SSL_CTX* Context() {
-    std::call_once(g_init_once, InitOnce);
+    if (InterlockedCompareExchange(&g_init_state, 2, 2) == 2)
+        return g_ctx;
+    if (InterlockedCompareExchange(&g_init_state, 1, 0) == 0) {
+        InitOnce();
+        InterlockedExchange(&g_init_state, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_init_state, 2, 2) != 2) {
+            Sleep(1);
+        }
+    }
     return g_ctx;
 }
 
 // ---- Socket + TLS transport ----
 
-SOCKET ConnectSocket(const UrlParts& parts) {
+struct Response {
+    int status;
+    std::string location;
+    long long contentLength;
+    bool chunked;
+    Response() : status(0), contentLength(-1), chunked(false) {}
+};
+
+class BodySink {
+public:
+    virtual ~BodySink() {}
+    virtual bool Begin(const Response&) = 0;
+    virtual bool Write(const char* data, size_t size) = 0;
+    virtual bool Finish() = 0;
+    virtual bool IsCancelled() { return false; }
+};
+
+SOCKET ConnectSocket(const UrlParts& parts, BodySink* sink) {
     struct addrinfo hints;
     ZeroMemory(&hints, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -227,6 +253,7 @@ SOCKET ConnectSocket(const UrlParts& parts) {
 
     SOCKET result = INVALID_SOCKET;
     for (struct addrinfo* ai = addresses; ai; ai = ai->ai_next) {
+        if (sink && sink->IsCancelled()) break;
         SOCKET socket_ = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (socket_ == INVALID_SOCKET) continue;
 
@@ -235,13 +262,23 @@ SOCKET ConnectSocket(const UrlParts& parts) {
 
         int connectResult = connect(socket_, ai->ai_addr, (int)ai->ai_addrlen);
         if (connectResult != 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
-            fd_set writeSet;
-            FD_ZERO(&writeSet);
-            FD_SET(socket_, &writeSet);
-            TIMEVAL timeout;
-            timeout.tv_sec = kConnectTimeoutMs / 1000;
-            timeout.tv_usec = (kConnectTimeoutMs % 1000) * 1000;
-            int ready = select(0, nullptr, &writeSet, nullptr, &timeout);
+            DWORD waited = 0;
+            int ready = 0;
+            while (waited < kConnectTimeoutMs) {
+                if (sink && sink->IsCancelled()) {
+                    ready = -1;
+                    break;
+                }
+                fd_set writeSet;
+                FD_ZERO(&writeSet);
+                FD_SET(socket_, &writeSet);
+                TIMEVAL timeout;
+                timeout.tv_sec = 0;
+                timeout.tv_usec = 250 * 1000;
+                ready = select(0, nullptr, &writeSet, nullptr, &timeout);
+                if (ready != 0) break;
+                waited += 250;
+            }
             if (ready == 1) {
                 int socketError = 0;
                 int socketErrorSize = sizeof(socketError);
@@ -266,22 +303,6 @@ SOCKET ConnectSocket(const UrlParts& parts) {
     return result;
 }
 
-struct Response {
-    int status;
-    std::string location;
-    long long contentLength;
-    bool chunked;
-    Response() : status(0), contentLength(-1), chunked(false) {}
-};
-
-class BodySink {
-public:
-    virtual ~BodySink() {}
-    virtual bool Begin(const Response&) = 0;
-    virtual bool Write(const char* data, size_t size) = 0;
-    virtual bool Finish() = 0;
-};
-
 class MemorySink : public BodySink {
 public:
     explicit MemorySink(std::string& storage) : storage_(storage) {}
@@ -298,21 +319,72 @@ private:
 
 class FileSink : public BodySink {
 public:
-    explicit FileSink(const std::wstring& path) : path_(path), handle_(INVALID_HANDLE_VALUE) {}
+    FileSink(const std::wstring& path,
+             DownloadProgressCallback onProgress,
+             void* userData)
+        : path_(path),
+          handle_(INVALID_HANDLE_VALUE),
+          onProgress_(onProgress),
+          userData_(userData),
+          bytesDownloaded_(0),
+          totalBytes_(-1),
+          lastNotifyTicks_(0),
+          cancelled_(false) {}
     ~FileSink() { Close(); }
-    bool Begin(const Response&) override {
+    bool Begin(const Response& response) override {
         handle_ = CreateFileW(path_.c_str(), GENERIC_WRITE, 0, nullptr,
                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        return handle_ != INVALID_HANDLE_VALUE;
+        if (handle_ == INVALID_HANDLE_VALUE) return false;
+        bytesDownloaded_ = 0;
+        totalBytes_ = response.contentLength;
+        lastNotifyTicks_ = GetTickCount();
+        if (!Notify(true)) {
+            Close();
+            return false;
+        }
+        return true;
     }
     bool Write(const char* data, size_t size) override {
+        if (cancelled_) return false;
         if (size == 0) return true;
         DWORD written = 0;
-        return WriteFile(handle_, data, (DWORD)size, &written, nullptr) &&
-               (size_t)written == size;
+        if (!WriteFile(handle_, data, (DWORD)size, &written, nullptr) ||
+            (size_t)written != size)
+            return false;
+        bytesDownloaded_ += size;
+        return Notify(false);
     }
-    bool Finish() override { Close(); return true; }
+    bool Finish() override {
+        bool ok = !cancelled_ && Notify(true);
+        Close();
+        return ok;
+    }
+    bool IsCancelled() override {
+        if (cancelled_) return true;
+        if (!onProgress_) return false;
+        DWORD now = GetTickCount();
+        if (now - lastNotifyTicks_ >= 250) {
+            return !Notify(true);
+        }
+        return false;
+    }
 private:
+    bool Notify(bool force) {
+        if (cancelled_) return false;
+        if (!onProgress_) return true;
+        DWORD now = GetTickCount();
+        bool done = totalBytes_ >= 0 &&
+                    bytesDownloaded_ >= static_cast<unsigned long long>(totalBytes_);
+        if (!force && !done && (now - lastNotifyTicks_ < 120))
+            return true;
+        lastNotifyTicks_ = now;
+        DownloadProgress progress{bytesDownloaded_, totalBytes_};
+        if (!onProgress_(progress, userData_)) {
+            cancelled_ = true;
+            return false;
+        }
+        return true;
+    }
     void Close() {
         if (handle_ != INVALID_HANDLE_VALUE) {
             CloseHandle(handle_);
@@ -321,53 +393,87 @@ private:
     }
     std::wstring path_;
     HANDLE handle_;
+    DownloadProgressCallback onProgress_;
+    void* userData_;
+    unsigned long long bytesDownloaded_;
+    long long totalBytes_;
+    DWORD lastNotifyTicks_;
+    bool cancelled_;
 };
 
 struct ByteReader {
     SSL* ssl;
+    SOCKET sock;
+    BodySink* sink;
     std::vector<char> buffer;
     size_t position;
     bool closed;
 
-    explicit ByteReader(SSL* sslValue) : ssl(sslValue), position(0), closed(false) {
+    ByteReader(SSL* sslValue, SOCKET socketValue, BodySink* sinkValue)
+        : ssl(sslValue), sock(socketValue), sink(sinkValue), position(0), closed(false) {
         buffer.reserve(16384);
     }
 
-    // Returns true when new data was read, false on EOF/error.
+    // Returns true when new data was read, false on EOF/error/cancel.
     bool Fill() {
         if (closed) return false;
-        char chunk[8192];
-        int received = SSL_read(ssl, chunk, (int)sizeof(chunk));
-        if (received > 0) {
-            buffer.insert(buffer.end(), chunk, chunk + received);
-            return true;
+        if (position == buffer.size()) {
+            buffer.clear();
+            position = 0;
+        } else if (position >= 16384) {
+            buffer.erase(buffer.begin(), buffer.begin() + position);
+            position = 0;
         }
-        int error = SSL_get_error(ssl, received);
-        if (error == SSL_ERROR_ZERO_RETURN) {
-            closed = true;
+        char chunk[16384];
+        DWORD startTicks = GetTickCount();
+        for (;;) {
+            if (sink && sink->IsCancelled()) return false;
+            int received = SSL_read(ssl, chunk, (int)sizeof(chunk));
+            if (received > 0) {
+                buffer.insert(buffer.end(), chunk, chunk + received);
+                return true;
+            }
+            int error = SSL_get_error(ssl, received);
+            if (error == SSL_ERROR_ZERO_RETURN) {
+                closed = true;
+                return false;
+            }
+            if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
+                if (GetTickCount() - startTicks >= kIoTimeoutMs)
+                    return false;
+                fd_set readSet;
+                fd_set writeSet;
+                FD_ZERO(&readSet);
+                FD_ZERO(&writeSet);
+                if (error == SSL_ERROR_WANT_READ) FD_SET(sock, &readSet);
+                if (error == SSL_ERROR_WANT_WRITE) FD_SET(sock, &writeSet);
+                TIMEVAL tv;
+                tv.tv_sec = 0;
+                tv.tv_usec = 250 * 1000;
+                int ready = select(0,
+                                   error == SSL_ERROR_WANT_READ ? &readSet : nullptr,
+                                   error == SSL_ERROR_WANT_WRITE ? &writeSet : nullptr,
+                                   nullptr, &tv);
+                if (ready < 0) return false;
+                continue;
+            }
             return false;
         }
-        return false;
     }
 
     bool ReadLine(std::string& line) {
         line.clear();
-        size_t start = position;
         for (;;) {
-            for (size_t i = start; i + 1 < buffer.size(); ++i) {
+            for (size_t i = position; i + 1 < buffer.size(); ++i) {
                 if (buffer[i] == '\r' && buffer[i + 1] == '\n') {
-                    line.append(buffer.data() + start, i - start);
+                    line.assign(buffer.data() + position, i - position);
                     position = i + 2;
                     return true;
                 }
             }
-            if (start < buffer.size()) {
-                line.append(buffer.data() + start, buffer.size() - start);
-                start = buffer.size();
-            }
+            if (buffer.size() - position > 64 * 1024) return false;
             if (closed) return false;
             if (!Fill()) return false;
-            if (line.size() > 64 * 1024) return false;
         }
     }
 
@@ -502,7 +608,6 @@ bool ReadResponse(ByteReader& reader, Response& response, BodySink& sink,
                 response.status == 308) &&
                !response.location.empty();
     if (redirect) {
-        reader.Discard();
         return true;
     }
 
@@ -547,7 +652,7 @@ bool RequestOnce(const std::string& url, const std::string& headers,
     if (!ParseUrl(url, parts)) return false;
     if (parts.scheme != "https") return false;
 
-    SOCKET socket_ = ConnectSocket(parts);
+    SOCKET socket_ = ConnectSocket(parts, &sink);
     if (socket_ == INVALID_SOCKET) return false;
 
     DWORD receiveTimeout = kIoTimeoutMs;
@@ -591,7 +696,9 @@ bool RequestOnce(const std::string& url, const std::string& headers,
         return false;
     }
 
-    ByteReader reader(ssl);
+    u_long nonBlockingRead = 1;
+    ioctlsocket(socket_, FIONBIO, &nonBlockingRead);
+    ByteReader reader(ssl, socket_, &sink);
     Response response;
     bool redirect = false;
     bool ok = ReadResponse(reader, response, sink, redirect);
@@ -653,8 +760,10 @@ bool HttpsFetch(const std::wstring& url, const std::wstring& headers,
 }
 
 bool HttpsDownload(const std::wstring& url, const std::wstring& path,
-                   const std::wstring& headers) {
-    FileSink sink(path);
+                   const std::wstring& headers,
+                   DownloadProgressCallback onProgress,
+                   void* userData) {
+    FileSink sink(path, onProgress, userData);
     std::string normalized = Utf8FromWide(ToHttps(url));
     if (normalized.compare(0, 6, "https:") != 0) return false;
     return HttpsGet(normalized, Utf8FromWide(headers), sink);
