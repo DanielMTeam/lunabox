@@ -68,7 +68,7 @@ static void AboutApplySecret() {
                    L"\x43F\x440\x438\x43B\x43E\x436\x435\x43D\x438\x439");
     ShowWindow(g_AboutLicense, SW_HIDE);
     ShowWindow(g_AboutLink, SW_HIDE);
-    SetWindowTextW(g_AboutCopyright, L"With love from DMT, <ivan2282@ivan2282.com>");
+    SetWindowTextW(g_AboutCopyright, L"With love from DM Team, <ivan2282@ivan2282.com>");
     InvalidateRect(g_AboutDialog, NULL, TRUE);
 }
 
@@ -268,7 +268,7 @@ void ShowAbout(HWND owner) {
                                   ScaleDpi(130) + prefixSize.cx, ScaleDpi(82), ScaleDpi(80), ScaleDpi(18),
                                   g_AboutDialog, (HMENU)2005,
                                   GetModuleHandleW(NULL), NULL);
-    g_AboutCopyright = CreateWindowExW(0, L"STATIC", L"Copyright 2026 - ivan2282",
+    g_AboutCopyright = CreateWindowExW(0, L"STATIC", L"Copyright 2026 - DM Team, ivan2282",
                                        WS_CHILD | WS_VISIBLE,
                                        ScaleDpi(130), ScaleDpi(106), ScaleDpi(320), ScaleDpi(18), g_AboutDialog, NULL,
                                        GetModuleHandleW(NULL), NULL);
