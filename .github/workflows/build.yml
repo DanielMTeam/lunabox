@@ -63,14 +63,15 @@ jobs:
       - name: Verify standalone PE32 binary
         run: |
           set -euo pipefail
-          HEADERS="$(i686-w64-mingw32-objdump -p src/lunabox.exe)"
-          echo "$HEADERS" | grep -q 'file format pei-i386'
-          echo "$HEADERS" | grep -qE 'MajorSubsystemVersion[[:space:]]+5$'
-          echo "$HEADERS" | grep -qE 'MinorSubsystemVersion[[:space:]]+1$'
-          i686-w64-mingw32-objdump -h src/lunabox.exe | grep -q '\.rsrc'
+          i686-w64-mingw32-objdump -p src/lunabox.exe > /tmp/headers.txt
+          i686-w64-mingw32-objdump -h src/lunabox.exe > /tmp/sections.txt
+          grep -q 'file format pei-i386' /tmp/headers.txt
+          grep -qE 'MajorSubsystemVersion[[:space:]]+5$' /tmp/headers.txt
+          grep -qE 'MinorSubsystemVersion[[:space:]]+1$' /tmp/headers.txt
+          grep -q '\.rsrc' /tmp/sections.txt
 
           ALLOWED='^(advapi32|comctl32|gdi32|gdiplus|kernel32|msimg32|msvcrt|ole32|oleaut32|psapi|shell32|shlwapi|user32|uxtheme|version|winmm|ws2_32)\.dll$'
-          DLLS="$(echo "$HEADERS" | awk '/DLL Name:/ {print tolower($3)}' | sort -u)"
+          DLLS="$(awk '/DLL Name:/ {print tolower($3)}' /tmp/headers.txt | sort -u)"
           echo "Imported DLLs:"
           echo "$DLLS"
           while IFS= read -r dll; do
