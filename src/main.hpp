@@ -31,6 +31,8 @@ constexpr int PROGRESS_MARQUEE_SPEED = 30;
 #define WM_SELF_UPDATE_READY (WM_APP + 16)
 #define WM_APPS_PARTIAL (WM_APP + 17)
 #define WM_ICONS_BATCH (WM_APP + 18)
+#define WM_APP_DISTRIBUTIONS_LOADED (WM_APP + 19)
+#define WM_CHOOSE_DISTRIBUTION (WM_APP + 20)
 // #define RUNABOX_SOUND // Easter egg disabled sadly:3
 
 void InitializeDpi() noexcept;

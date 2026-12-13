@@ -123,6 +123,7 @@ HWND g_WindowHandle = NULL,
     g_DetailsIcon = NULL,
     g_DetailsName = NULL,
     g_DetailsVersion = NULL,
+    g_DetailsVersionCombo = NULL,
     g_DetailsDescription = NULL,
     g_DetailsScreenshot = NULL,
     g_ScreenshotNextButton = NULL,
@@ -186,6 +187,13 @@ static HMODULE g_RichEditModule = NULL;
 static bool g_DetailsDescriptionIsRichEdit = false;
 static std::wstring g_DetailsDescriptionPlain;
 static std::vector<MarkdownLink> g_DetailsDescriptionLinks;
+static int g_DetailsAppId = 0;
+static bool g_DetailsHasVersionCombo = false;
+static bool g_SyncingVersionCombo = false;
+static std::vector<DistributionInfo> g_DetailsDistributions;
+static std::map<int, std::vector<DistributionInfo>> g_AppDistributionsCache;
+static std::map<int, int> g_SelectedDistributionIds;
+static volatile LONG g_DistFetchGeneration = 0;
 
 HIMAGELIST g_hImageList = NULL,
     g_hTreeImageList = NULL,
@@ -568,6 +576,7 @@ static std::map<int, INT> g_SelectedImageIndices;
 void ClearSessionCatalogs() {
     g_SearchCatalogs.clear();
     g_CategoryCatalogs.clear();
+    g_AppDistributionsCache.clear();
     g_CategoriesLoaded = false;
 }
 
@@ -1649,6 +1658,12 @@ static void SaveSelectedAppMetadata(const AppRow& app) {
     WriteRegistryString(key, L"Version", app.version);
     WriteRegistryString(key, L"Description", app.description);
     WriteRegistryString(key, L"IconUrl", app.iconUrl);
+    std::map<int, int>::const_iterator distIt = g_SelectedDistributionIds.find(app.id);
+    if (distIt != g_SelectedDistributionIds.end() && distIt->second > 0) {
+        DWORD distId = static_cast<DWORD>(distIt->second);
+        RegSetValueExW(key, L"DistributionId", 0, REG_DWORD,
+                       reinterpret_cast<const BYTE*>(&distId), sizeof(distId));
+    }
     RegCloseKey(key);
 }
 
@@ -1679,6 +1694,14 @@ static void LoadSelectedAppIds() {
                         app.version = ReadRegString(metadata, L"Version");
                         app.description = ReadRegString(metadata, L"Description");
                         app.iconUrl = ReadRegString(metadata, L"IconUrl");
+                        DWORD distId = 0;
+                        DWORD distSize = sizeof(distId);
+                        DWORD distType = 0;
+                        if (RegQueryValueExW(metadata, L"DistributionId", NULL, &distType,
+                                             reinterpret_cast<BYTE*>(&distId), &distSize) == ERROR_SUCCESS &&
+                            distType == REG_DWORD && distId > 0) {
+                            g_SelectedDistributionIds[appId] = static_cast<int>(distId);
+                        }
                         RegCloseKey(metadata);
                     }
                     app.iconPath = IconPath(appId);
@@ -1702,8 +1725,12 @@ static void UpdateAppSelection(int appId, bool selected, const AppRow* app) {
     if (selected && it == g_SelectedAppIds.end()) g_SelectedAppIds.push_back(appId);
     if (!selected && it != g_SelectedAppIds.end()) g_SelectedAppIds.erase(it);
     if (selected && app) {
-        g_SelectedAppMetadata[appId] = *app;
-        SaveSelectedAppMetadata(*app);
+        AppRow copy = *app;
+        std::map<int, std::wstring>::const_iterator vit = g_AppVersions.find(appId);
+        if (vit != g_AppVersions.end() && !vit->second.empty())
+            copy.version = vit->second;
+        g_SelectedAppMetadata[appId] = copy;
+        SaveSelectedAppMetadata(copy);
     } else if (!selected) {
         g_SelectedAppMetadata.erase(appId);
         std::wstring key = SelectedAppRegistryKey(appId);
@@ -2557,7 +2584,26 @@ struct InstallBatchContext {
     std::map<int, AppRow> apps;
     bool systemWide;
     std::wstring platform;
+    std::map<int, int> chosenDistributionIds;
 };
+
+struct ChooseDistributionRequest {
+    int appId;
+    std::wstring appName;
+    std::vector<DistributionInfo> options;
+    int defaultDistId;
+    int chosenDistId;
+    bool cancelled;
+    ChooseDistributionRequest()
+        : appId(0), defaultDistId(0), chosenDistId(0), cancelled(true) {}
+};
+
+static std::wstring DistributionTypeLabel(const std::wstring& manifestType, bool emptyIfNone) {
+    if (manifestType == L"installer") return l10n::Tr(STR_DIST_TYPE_INSTALLER);
+    if (manifestType == L"program") return l10n::Tr(STR_DIST_TYPE_PROGRAM);
+    if (manifestType == L"file") return l10n::Tr(STR_DIST_TYPE_FILE);
+    return emptyIfNone ? L"" : l10n::Tr(STR_DIST_TYPE_OTHER);
+}
 
 struct InstallProgressUpdate {
     int itemIndex;
@@ -3004,7 +3050,8 @@ static bool InstallDownloadCallback(const lunacompanion::DownloadProgress& progr
 
 static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, HWND window,
                           int itemIndex, int itemTotal, const std::wstring& platform,
-                          const std::wstring& installedVersion = L"", bool* alreadyCurrent = NULL) {
+                          const std::wstring& installedVersion = L"", bool* alreadyCurrent = NULL,
+                          int preferredDistributionId = 0, bool allowUserPicker = true) {
     if (alreadyCurrent) *alreadyCurrent = false;
     if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) return false;
 
@@ -3012,24 +3059,70 @@ static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, 
                      l10n::Tr(STR_STAGE_FETCHING),
                      name + L": " + l10n::Tr(STR_STAGE_FETCHING));
     WCHAR url[256];
-    wsprintfW(url, API_URL L"/v3/apps/%d/distributions/", appId);
+    wsprintfW(url, API_URL L"/v3/apps/%d/distributions/?limit=100", appId);
     std::wstring response;
     if (!FetchText(url, response)) return false;
     if (InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0) return false;
 
-    std::wstring distribution = FirstDownloadableDistribution(response, platform);
-    if (distribution.empty()) return false;
-    std::wstring link = JsonString(distribution, L"download_url");
+    std::vector<DistributionInfo> allDists = ParseDistributions(response);
+    if (allDists.empty()) return false;
+    std::vector<DistributionInfo> filtered = FilterDistributionsForPlatform(allDists, platform);
+
+    DistributionInfo chosen;
+    bool found = false;
+    bool explicitlyChosen = false;
+
+    if (preferredDistributionId > 0) {
+        int idx = FindDistributionIndexById(filtered, preferredDistributionId);
+        if (idx >= 0) {
+            chosen = filtered[(size_t)idx];
+            found = true;
+            explicitlyChosen = true;
+        } else {
+            idx = FindDistributionIndexById(allDists, preferredDistributionId);
+            if (idx >= 0) {
+                chosen = allDists[(size_t)idx];
+                found = true;
+                explicitlyChosen = true;
+            }
+        }
+    }
+
+    if (!found && filtered.size() > 1 && allowUserPicker && window) {
+        ChooseDistributionRequest req;
+        req.appId = appId;
+        req.appName = name;
+        req.options = filtered;
+        req.defaultDistId = preferredDistributionId > 0 ? preferredDistributionId : filtered[0].id;
+        SendMessageW(window, WM_CHOOSE_DISTRIBUTION, 0, reinterpret_cast<LPARAM>(&req));
+        if (req.cancelled || req.chosenDistId <= 0) {
+            if (itemTotal == 1)
+                InterlockedExchange(&g_InstallCancelRequested, 1);
+            return false;
+        }
+        int idx = FindDistributionIndexById(filtered, req.chosenDistId);
+        if (idx >= 0) {
+            chosen = filtered[(size_t)idx];
+            found = true;
+            explicitlyChosen = true;
+        }
+    }
+
+    if (!found) {
+        chosen = filtered[0];
+    }
+
+    std::wstring link = chosen.downloadUrl;
     if (link.empty()) return false;
     std::wstring downloadUrl = link[0] == L'/' ? std::wstring(API_URL) + link : lunacompanion::ToHttps(link);
-    std::wstring manifest = JsonObject(distribution, L"lunabox_manifest");
-    std::wstring type = JsonString(manifest, L"type");
-    std::wstring archivePath = JsonString(manifest, L"path");
-    std::wstring version = JsonString(distribution, L"version");
-    if (!installedVersion.empty() && CompareVersions(version, installedVersion) <= 0) {
+    std::wstring type = chosen.manifestType;
+    std::wstring archivePath = chosen.archivePath;
+    std::wstring version = chosen.version;
+    if (!installedVersion.empty() && !explicitlyChosen && CompareVersions(version, installedVersion) <= 0) {
         if (alreadyCurrent) *alreadyCurrent = true;
         return false;
     }
+    std::wstring displayLabel = version.empty() ? name : (name + L" (" + version + L")");
     wchar_t temp[MAX_PATH] = L"";
     DWORD tempLength = GetTempPathW(ARRAYSIZE(temp), temp);
     if (!tempLength || tempLength >= ARRAYSIZE(temp)) return false;
@@ -3040,9 +3133,9 @@ static bool InstallOneApp(int appId, const std::wstring& name, bool systemWide, 
     std::wstring downloadPath = downloadDirectory + L"\\" + filename;
     DeleteFileW(downloadPath.c_str());
 
-    PostInstallStage(window, itemIndex, itemTotal, name, l10n::Tr(STR_STAGE_DOWNLOADING));
+    PostInstallStage(window, itemIndex, itemTotal, displayLabel, l10n::Tr(STR_STAGE_DOWNLOADING));
     DWORD now = GetTickCount();
-    InstallDownloadTracker tracker{window, itemIndex, itemTotal, name, 0, 0, now, now, 0.0, false};
+    InstallDownloadTracker tracker{window, itemIndex, itemTotal, displayLabel, 0, 0, now, now, 0.0, false};
     if (!lunacompanion::HttpsDownload(downloadUrl, downloadPath, L"", InstallDownloadCallback, &tracker)) {
         DeleteFileW(downloadPath.c_str());
         return false;
@@ -3134,6 +3227,7 @@ struct LunaUpdateContext {
     HWND window;
     InstalledApp app;
     std::wstring platform;
+    int preferredDistributionId;
 };
 
 static DWORD WINAPI LunaUpdateThread(LPVOID parameter) {
@@ -3141,7 +3235,8 @@ static DWORD WINAPI LunaUpdateThread(LPVOID parameter) {
     bool alreadyCurrent = false;
     bool installed = InstallOneApp(context->app.appId, context->app.name,
                                    context->app.systemWide, context->window,
-                                   1, 1, context->platform, context->app.version, &alreadyCurrent);
+                                   1, 1, context->platform, context->app.version, &alreadyCurrent,
+                                   context->preferredDistributionId, true);
     bool cancelled = InterlockedExchangeAdd(&g_InstallCancelRequested, 0) != 0;
     std::wstring summary;
     if (cancelled)
@@ -3164,7 +3259,10 @@ static void StartLunaUpdate(HWND window) {
     if (!app || app->appId <= 0 || InterlockedExchange(&g_InstallInProgress, 1)) return;
     InterlockedExchange(&g_InstallCancelRequested, 0);
     ShowInstallProgressWindow(window, true);
-    LunaUpdateContext* context = new LunaUpdateContext{window, *app, ActivePlatformCode()};
+    int preferredDistId = 0;
+    std::map<int, int>::const_iterator distIt = g_SelectedDistributionIds.find(app->appId);
+    if (distIt != g_SelectedDistributionIds.end()) preferredDistId = distIt->second;
+    LunaUpdateContext* context = new LunaUpdateContext{window, *app, ActivePlatformCode(), preferredDistId};
     SetInstalledToolbarState();
     HANDLE thread = CreateThread(NULL, 0, LunaUpdateThread, context, 0, NULL);
     if (thread) {
@@ -3186,8 +3284,12 @@ static DWORD WINAPI InstallSelectedAppsThread(LPVOID parameter) {
         int appId = context->appIds[idx];
         std::map<int, AppRow>::const_iterator app = context->apps.find(appId);
         std::wstring name = app == context->apps.end() ? L"App" : app->second.name;
+        int preferredDistId = 0;
+        std::map<int, int>::const_iterator distIt = context->chosenDistributionIds.find(appId);
+        if (distIt != context->chosenDistributionIds.end()) preferredDistId = distIt->second;
         bool ok = InstallOneApp(appId, name, context->systemWide, context->window,
-                                idx + 1, total, context->platform);
+                                idx + 1, total, context->platform, L"", NULL,
+                                preferredDistId, true);
         if (ok) {
             ++completed;
             PostInstallStage(context->window, idx + 1, total, name,
@@ -3230,6 +3332,7 @@ static void StartSelectedAppsInstall(HWND window) {
     context->apps = g_SelectedAppMetadata;
     context->systemWide = g_SystemWideMode;
     context->platform = ActivePlatformCode();
+    context->chosenDistributionIds = g_SelectedDistributionIds;
     SetSelectedToolbarState();
     HANDLE thread = CreateThread(NULL, 0, InstallSelectedAppsThread, context, 0, NULL);
     if (thread) {
@@ -3459,8 +3562,372 @@ static void SetDetailsDescriptionMarkdown(const std::wstring& markdown, bool all
     }
 }
 
+struct AppDistributionsMessage {
+    int appId;
+    LONG generation;
+    std::vector<DistributionInfo> dists;
+};
+
+struct AppDistributionsLoadContext {
+    HWND window;
+    int appId;
+    LONG generation;
+};
+
+static DWORD WINAPI AppDistributionsLoadThread(LPVOID parameter) {
+    std::unique_ptr<AppDistributionsLoadContext> context(
+        static_cast<AppDistributionsLoadContext*>(parameter));
+    WCHAR url[256];
+    wsprintfW(url, API_URL L"/v3/apps/%d/distributions/?limit=100", context->appId);
+    std::wstring response;
+    std::vector<DistributionInfo> dists;
+    if (FetchText(url, response) && !response.empty()) {
+        dists = ParseDistributions(response);
+    }
+    AppDistributionsMessage* msg = new AppDistributionsMessage{
+        context->appId, context->generation, std::move(dists)};
+    if (!PostMessageW(context->window, WM_APP_DISTRIBUTIONS_LOADED, 0,
+                      reinterpret_cast<LPARAM>(msg))) {
+        delete msg;
+    }
+    return 0;
+}
+
+static void StartAppDistributionsLoad(HWND window, int appId) {
+    if (!window || appId <= 0) return;
+    LONG gen = InterlockedIncrement(&g_DistFetchGeneration);
+    AppDistributionsLoadContext* ctx = new AppDistributionsLoadContext{window, appId, gen};
+    HANDLE thread = CreateThread(NULL, 0, AppDistributionsLoadThread, ctx, 0, NULL);
+    if (thread) CloseHandle(thread);
+    else delete ctx;
+}
+
+static void SyncSelectedDistributionToUi(int appId, const DistributionInfo& chosen) {
+    g_SelectedDistributionIds[appId] = chosen.id;
+    g_AppVersions[appId] = chosen.version;
+    for (AppRow& app : g_Apps) {
+        if (app.id == appId) {
+            app.version = chosen.version;
+            break;
+        }
+    }
+    std::map<int, AppRow>::iterator metaIt = g_SelectedAppMetadata.find(appId);
+    if (metaIt != g_SelectedAppMetadata.end()) {
+        metaIt->second.version = chosen.version;
+        if (IsAppSelected(appId))
+            SaveSelectedAppMetadata(metaIt->second);
+    } else if (IsAppSelected(appId)) {
+        AppRow row = {};
+        row.id = appId;
+        for (const AppRow& a : g_Apps) {
+            if (a.id == appId) { row = a; break; }
+        }
+        row.version = chosen.version;
+        g_SelectedAppMetadata[appId] = row;
+        SaveSelectedAppMetadata(row);
+    }
+    if (g_ListViewHandle &&
+        (g_AppListMode == AppListMode_Available || g_AppListMode == AppListMode_SelectedForInstall)) {
+        std::map<int, INT>::const_iterator rowIt = g_AppRowIndex.find(appId);
+        if (rowIt != g_AppRowIndex.end()) {
+            ListView_SetItemText(g_ListViewHandle, rowIt->second, 1,
+                                 const_cast<PWSTR>(chosen.version.c_str()));
+        }
+    }
+}
+
+static void ApplyDetailsDistributions(int appId, const std::vector<DistributionInfo>& allDists) {
+    if (appId != g_DetailsAppId || !g_DetailsVersionCombo || !g_DetailsVisible) return;
+    std::wstring platform = ActivePlatformCode();
+    std::vector<DistributionInfo> filtered = FilterDistributionsForPlatform(allDists, platform);
+    if (filtered.size() <= 1) {
+        g_DetailsHasVersionCombo = false;
+        g_DetailsDistributions.clear();
+        ShowWindow(g_DetailsVersionCombo, SW_HIDE);
+        if (filtered.size() == 1 && !filtered[0].version.empty()) {
+            WCHAR Details[256] = L"";
+            wsprintfW(Details, l10n::Tr(STR_VERSION_LABEL), filtered[0].version.c_str());
+            SetWindowTextW(g_DetailsVersion, Details);
+        }
+        Reposition(g_WindowHandle);
+        return;
+    }
+
+    g_DetailsDistributions = std::move(filtered);
+    g_DetailsHasVersionCombo = true;
+
+    std::wstring prefix = ExtractLabelPrefix(l10n::Tr(STR_VERSION_LABEL));
+    while (!prefix.empty() && prefix.back() == L' ') prefix.pop_back();
+    SetWindowTextW(g_DetailsVersion, prefix.c_str());
+
+    g_SyncingVersionCombo = true;
+    SendMessageW(g_DetailsVersionCombo, CB_RESETCONTENT, 0, 0);
+    bool showPlatform = platform.empty();
+    for (size_t i = 0; i < g_DetailsDistributions.size(); ++i) {
+        std::wstring typeLabel = DistributionTypeLabel(g_DetailsDistributions[i].manifestType, true);
+        std::wstring label = FormatDistributionComboLabel(
+            g_DetailsDistributions[i], typeLabel, showPlatform);
+        SendMessageW(g_DetailsVersionCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+    }
+    int selectIdx = 0;
+    std::map<int, int>::const_iterator savedIt = g_SelectedDistributionIds.find(appId);
+    if (savedIt != g_SelectedDistributionIds.end()) {
+        int found = FindDistributionIndexById(g_DetailsDistributions, savedIt->second);
+        if (found >= 0) selectIdx = found;
+    }
+    SendMessageW(g_DetailsVersionCombo, CB_SETCURSEL, (WPARAM)selectIdx, 0);
+    g_SyncingVersionCombo = false;
+
+    Reposition(g_WindowHandle);
+}
+
+struct DistPickerDialogState {
+    ChooseDistributionRequest* req;
+    HWND list;
+    HWND label;
+    HWND installBtn;
+    HWND cancelBtn;
+    HFONT font;
+    bool confirmed;
+    bool closed;
+};
+
+static DistPickerDialogState* g_DistPickerState = NULL;
+
+static LRESULT CALLBACK DistPickerWindowProc(HWND window, UINT message,
+                                             WPARAM wParam, LPARAM lParam) {
+    DistPickerDialogState* st = g_DistPickerState;
+    switch (message) {
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK && st && !st->closed) {
+                INT sel = ListView_GetNextItem(st->list, -1, LVNI_SELECTED);
+                if (sel < 0) sel = 0;
+                if (sel >= 0 && sel < (INT)st->req->options.size()) {
+                    st->req->chosenDistId = st->req->options[(size_t)sel].id;
+                    st->req->cancelled = false;
+                    st->confirmed = true;
+                }
+                st->closed = true;
+                DestroyWindow(window);
+                return 0;
+            }
+            if (LOWORD(wParam) == IDCANCEL && st && !st->closed) {
+                st->req->cancelled = true;
+                st->closed = true;
+                DestroyWindow(window);
+                return 0;
+            }
+            break;
+        case WM_NOTIFY:
+            if (st && lParam) {
+                LPNMHDR hdr = reinterpret_cast<LPNMHDR>(lParam);
+                if (hdr->hwndFrom == st->list &&
+                    (hdr->code == LVN_ITEMACTIVATE || hdr->code == NM_DBLCLK)) {
+                    PostMessageW(window, WM_COMMAND, IDOK, 0);
+                    return 0;
+                }
+            }
+            break;
+        case WM_CLOSE:
+            if (st && !st->closed) {
+                st->req->cancelled = true;
+                st->closed = true;
+            }
+            DestroyWindow(window);
+            return 0;
+        case WM_DESTROY:
+            if (st) st->closed = true;
+            return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+static void ShowDistributionPickerDialog(HWND owner, ChooseDistributionRequest& req) {
+    if (req.options.empty()) return;
+    static bool registered = false;
+    const wchar_t* className = L"LunaBoxDistPicker";
+    if (!registered) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = DistPickerWindowProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = className;
+        registered = RegisterClassW(&wc) != 0;
+    }
+    if (!registered) {
+        req.chosenDistId = req.options[0].id;
+        req.cancelled = false;
+        return;
+    }
+
+    int dlgW = ScaleDpi(500);
+    int dlgH = ScaleDpi(320);
+    int x = CW_USEDEFAULT;
+    int y = CW_USEDEFAULT;
+    RECT ownerRect;
+    if (owner && GetWindowRect(owner, &ownerRect)) {
+        x = ownerRect.left + ((ownerRect.right - ownerRect.left) - dlgW) / 2;
+        y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - dlgH) / 2;
+    }
+
+    WCHAR title[320];
+    wsprintfW(title, l10n::Tr(STR_CHOOSE_DISTRIBUTION_TITLE), req.appName.c_str());
+
+    DistPickerDialogState state = {};
+    state.req = &req;
+    state.font = CreateUIFont(15);
+    g_DistPickerState = &state;
+
+    bool reenableMain = (g_WindowHandle && g_WindowHandle != owner && IsWindowEnabled(g_WindowHandle));
+    bool reenableInst = (g_InstallDialog && g_InstallDialog != owner && IsWindowEnabled(g_InstallDialog));
+    bool reenableOwner = (owner && IsWindowEnabled(owner));
+    if (reenableMain) EnableWindow(g_WindowHandle, FALSE);
+    if (reenableInst) EnableWindow(g_InstallDialog, FALSE);
+    if (reenableOwner) EnableWindow(owner, FALSE);
+
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, className, title,
+        WS_CAPTION | WS_SYSMENU,
+        x, y, dlgW, dlgH,
+        owner, NULL, GetModuleHandleW(NULL), NULL);
+
+    if (!dlg) {
+        if (reenableOwner) EnableWindow(owner, TRUE);
+        if (reenableInst) EnableWindow(g_InstallDialog, TRUE);
+        if (reenableMain) EnableWindow(g_WindowHandle, TRUE);
+        if (state.font) DeleteObject(state.font);
+        g_DistPickerState = NULL;
+        req.chosenDistId = req.options[0].id;
+        req.cancelled = false;
+        return;
+    }
+
+    RECT client;
+    GetClientRect(dlg, &client);
+    int margin = ScaleDpi(12);
+    int innerW = (client.right - client.left) - margin * 2;
+    int innerH = (client.bottom - client.top) - margin * 2;
+
+    WCHAR prompt[512];
+    wsprintfW(prompt, l10n::Tr(STR_CHOOSE_DISTRIBUTION_PROMPT), req.appName.c_str());
+    state.label = CreateWindowExW(
+        0, L"STATIC", prompt,
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+        margin, margin, innerW, ScaleDpi(34),
+        dlg, NULL, GetModuleHandleW(NULL), NULL);
+
+    int btnW = ScaleDpi(100);
+    int btnH = ScaleDpi(26);
+    int btnY = client.bottom - margin - btnH;
+    int listY = margin + ScaleDpi(38);
+    int listH = btnY - listY - ScaleDpi(10);
+    if (listH < ScaleDpi(90)) listH = ScaleDpi(90);
+
+    state.list = CreateWindowExW(
+        WS_EX_CLIENTEDGE, WC_LISTVIEW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        margin, listY, innerW, listH,
+        dlg, (HMENU)3001, GetModuleHandleW(NULL), NULL);
+    ListView_SetExtendedListViewStyle(state.list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+
+    const wchar_t* colNames[] = {
+        l10n::Tr(STR_COL_VERSION),
+        l10n::Tr(STR_COL_TYPE),
+        l10n::Tr(STR_COL_PLATFORM),
+        l10n::Tr(STR_COL_PUBLISHED)
+    };
+    INT colWidths[] = {
+        ScaleDpi(165), ScaleDpi(95), ScaleDpi(110), ScaleDpi(90)
+    };
+    for (int c = 0; c < 4; ++c) {
+        LVCOLUMNW col = {};
+        col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        col.pszText = const_cast<PWSTR>(colNames[c]);
+        col.cx = colWidths[c];
+        col.iSubItem = c;
+        ListView_InsertColumn(state.list, c, &col);
+    }
+
+    int defaultIdx = FindDistributionIndexById(req.options, req.defaultDistId);
+    if (defaultIdx < 0) defaultIdx = 0;
+
+    for (INT i = 0; i < (INT)req.options.size(); ++i) {
+        const DistributionInfo& d = req.options[(size_t)i];
+        std::wstring verText = d.version.empty() ? l10n::Tr(STR_UNKNOWN) : d.version;
+        std::wstring typeText = DistributionTypeLabel(d.manifestType, false);
+        std::wstring platText = d.platformLabel.empty() ? l10n::Tr(STR_UNKNOWN) : d.platformLabel;
+        std::wstring pubText = d.published;
+
+        LVITEMW item = {};
+        item.mask = LVIF_TEXT | LVIF_STATE;
+        item.iItem = i;
+        item.pszText = const_cast<PWSTR>(verText.c_str());
+        if (i == defaultIdx) {
+            item.state = LVIS_SELECTED | LVIS_FOCUSED;
+            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        }
+        ListView_InsertItem(state.list, &item);
+        ListView_SetItemText(state.list, i, 1, const_cast<PWSTR>(typeText.c_str()));
+        ListView_SetItemText(state.list, i, 2, const_cast<PWSTR>(platText.c_str()));
+        ListView_SetItemText(state.list, i, 3, const_cast<PWSTR>(pubText.c_str()));
+    }
+    ListView_EnsureVisible(state.list, defaultIdx, FALSE);
+
+    state.installBtn = CreateWindowExW(
+        0, L"BUTTON", l10n::Tr(STR_INSTALL),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        client.right - margin - btnW * 2 - ScaleDpi(8), btnY, btnW, btnH,
+        dlg, (HMENU)IDOK, GetModuleHandleW(NULL), NULL);
+    state.cancelBtn = CreateWindowExW(
+        0, L"BUTTON", l10n::Tr(STR_CANCEL),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        client.right - margin - btnW, btnY, btnW, btnH,
+        dlg, (HMENU)IDCANCEL, GetModuleHandleW(NULL), NULL);
+    (void)innerH;
+
+    if (state.font) {
+        SendMessageW(state.label, WM_SETFONT, (WPARAM)state.font, TRUE);
+        SendMessageW(state.list, WM_SETFONT, (WPARAM)state.font, TRUE);
+        SendMessageW(state.installBtn, WM_SETFONT, (WPARAM)state.font, TRUE);
+        SendMessageW(state.cancelBtn, WM_SETFONT, (WPARAM)state.font, TRUE);
+    }
+
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(state.list);
+
+    MSG msg;
+    while (!state.closed && GetMessageW(&msg, NULL, 0, 0)) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if (reenableOwner) EnableWindow(owner, TRUE);
+    if (reenableInst) EnableWindow(g_InstallDialog, TRUE);
+    if (reenableMain) EnableWindow(g_WindowHandle, TRUE);
+    if (owner) SetActiveWindow(owner);
+    if (IsWindow(dlg)) DestroyWindow(dlg);
+    if (state.font) DeleteObject(state.font);
+    g_DistPickerState = NULL;
+}
+
 static LRESULT CALLBACK DetailsContainerProc(HWND window, UINT message,
                                              WPARAM wParam, LPARAM lParam) {
+    if (message == WM_COMMAND &&
+        LOWORD(wParam) == COMBO_DETAILS_VERSION &&
+        HIWORD(wParam) == CBN_SELCHANGE &&
+        !g_SyncingVersionCombo &&
+        g_DetailsAppId > 0) {
+        LRESULT sel = SendMessageW(g_DetailsVersionCombo, CB_GETCURSEL, 0, 0);
+        if (sel >= 0 && (size_t)sel < g_DetailsDistributions.size()) {
+            const DistributionInfo& chosen = g_DetailsDistributions[(size_t)sel];
+            SyncSelectedDistributionToUi(g_DetailsAppId, chosen);
+        }
+        return 0;
+    }
     if (message == WM_NOTIFY) {
         LPNMHDR hdr = reinterpret_cast<LPNMHDR>(lParam);
         if (hdr && hdr->hwndFrom == g_DetailsDescription && hdr->code == EN_LINK) {
@@ -3502,6 +3969,10 @@ static LRESULT CALLBACK DetailsContainerProc(HWND window, UINT message,
 }
 
 static void UpdateInstalledDetails() {
+    g_DetailsAppId = 0;
+    g_DetailsHasVersionCombo = false;
+    g_DetailsDistributions.clear();
+    if (g_DetailsVersionCombo) ShowWindow(g_DetailsVersionCombo, SW_HIDE);
     const InstalledApp* app = SelectedInstalledApp();
     if (!app) {
         g_ScreenshotRequestedAppId = 0;
@@ -3630,6 +4101,10 @@ static VOID WINAPI UpdateDetails() {
     if (SelectedIndex < 0) {
         if (!g_DetailsVisible && g_ScreenshotRequestedAppId == 0)
             return;
+        g_DetailsAppId = 0;
+        g_DetailsHasVersionCombo = false;
+        g_DetailsDistributions.clear();
+        if (g_DetailsVersionCombo) ShowWindow(g_DetailsVersionCombo, SW_HIDE);
         g_ScreenshotRequestedAppId = 0;
         ClearScreenshot();
         g_DetailsExpanded = FALSE;
@@ -3653,34 +4128,45 @@ static VOID WINAPI UpdateDetails() {
     SelectedItem.mask = LVIF_PARAM;
     SelectedItem.iItem = SelectedIndex;
     ListView_GetItem(g_ListViewHandle, &SelectedItem);
-    std::wstring FullDescription;
-        for (const AppRow& app : g_Apps) {
-            if (app.id == (int)SelectedItem.lParam) {
-                FullDescription = app.description;
-                if (g_DetailsAppIconBitmap) {
-                    DeleteObject(g_DetailsAppIconBitmap);
-                    g_DetailsAppIconBitmap = NULL;
-                }
-                g_DetailsAppIconBitmap = LoadScaledBitmap(app.iconPath, ScaleDpi(48), ScaleDpi(48));
-                if (g_DetailsAppIconBitmap)
-                    SendMessageW(g_DetailsIcon, STM_SETIMAGE, IMAGE_BITMAP,
-                                 (LPARAM)g_DetailsAppIconBitmap);
-                else {
-                    g_DetailsAppIconBitmap = CreatePlaceholderBitmap(ScaleDpi(48), ScaleDpi(48));
-                    SendMessageW(g_DetailsIcon, STM_SETIMAGE, IMAGE_BITMAP,
-                                 (LPARAM)g_DetailsAppIconBitmap);
-                }
-                InterlockedExchange(&g_PriorityIconAppId, app.id);
-                if (g_ScreenshotRequestedAppId != app.id) {
-                    g_ScreenshotRequestedAppId = app.id;
-                    g_ScreenshotIndex = 0;
-                    ClearScreenshot();
-                    if (!app.screenshotUrls.empty())
-                        StartScreenshotLoad(g_WindowHandle, app.id, g_ScreenshotIndex, app.screenshotUrls[0]);
-                }
-                break;
-            }
+    int appId = (int)SelectedItem.lParam;
+    const AppRow* foundApp = NULL;
+    for (const AppRow& app : g_Apps) {
+        if (app.id == appId) {
+            foundApp = &app;
+            break;
         }
+    }
+    if (!foundApp) {
+        std::map<int, AppRow>::const_iterator metaIt = g_SelectedAppMetadata.find(appId);
+        if (metaIt != g_SelectedAppMetadata.end())
+            foundApp = &metaIt->second;
+    }
+
+    std::wstring FullDescription;
+    if (foundApp) {
+        FullDescription = foundApp->description;
+        if (g_DetailsAppIconBitmap) {
+            DeleteObject(g_DetailsAppIconBitmap);
+            g_DetailsAppIconBitmap = NULL;
+        }
+        g_DetailsAppIconBitmap = LoadScaledBitmap(foundApp->iconPath, ScaleDpi(48), ScaleDpi(48));
+        if (g_DetailsAppIconBitmap)
+            SendMessageW(g_DetailsIcon, STM_SETIMAGE, IMAGE_BITMAP,
+                         (LPARAM)g_DetailsAppIconBitmap);
+        else {
+            g_DetailsAppIconBitmap = CreatePlaceholderBitmap(ScaleDpi(48), ScaleDpi(48));
+            SendMessageW(g_DetailsIcon, STM_SETIMAGE, IMAGE_BITMAP,
+                         (LPARAM)g_DetailsAppIconBitmap);
+        }
+        InterlockedExchange(&g_PriorityIconAppId, foundApp->id);
+        if (g_ScreenshotRequestedAppId != foundApp->id) {
+            g_ScreenshotRequestedAppId = foundApp->id;
+            g_ScreenshotIndex = 0;
+            ClearScreenshot();
+            if (!foundApp->screenshotUrls.empty())
+                StartScreenshotLoad(g_WindowHandle, foundApp->id, g_ScreenshotIndex, foundApp->screenshotUrls[0]);
+        }
+    }
 
     wsprintfW(Details, l10n::Tr(STR_NAME_LABEL), Name);
     SetWindowTextW(g_DetailsName, Details);
@@ -3688,11 +4174,25 @@ static VOID WINAPI UpdateDetails() {
     SetWindowTextW(g_DetailsVersion, Details);
     SetDetailsDescriptionMarkdown(FullDescription, true);
 
+    g_DetailsAppId = appId;
+    g_DetailsHasVersionCombo = false;
+    g_DetailsDistributions.clear();
+    if (g_DetailsVersionCombo) ShowWindow(g_DetailsVersionCombo, SW_HIDE);
+
     g_DetailsVisible = TRUE;
     ShowWindow(g_DetailsHandle, SW_SHOW);
     SetWindowTextW(g_DetailsExpandButton, g_DetailsExpanded ? L"v" : L"^");
     InvalidateRect(g_DetailsHandle, NULL, TRUE);
-    Reposition(g_WindowHandle);
+
+    std::map<int, std::vector<DistributionInfo>>::const_iterator cachedDists =
+        g_AppDistributionsCache.find(appId);
+    if (cachedDists != g_AppDistributionsCache.end()) {
+        ApplyDetailsDistributions(appId, cachedDists->second);
+    } else {
+        Reposition(g_WindowHandle);
+        if (appId > 0)
+            StartAppDistributionsLoad(g_WindowHandle, appId);
+    }
 }
 
 static void NavigateScreenshot(HWND window, INT direction) {
@@ -3834,6 +4334,10 @@ static HWND WINAPI AddDetails(HWND WindowHandle) {
     g_DetailsVersion = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | SS_LEFT | SS_NOPREFIX,
                                         0, 0, ScaleDpi(300), ScaleDpi(24), DetailsHandle, NULL,
                                         GetModuleHandle(NULL), NULL);
+    g_DetailsVersionCombo = CreateWindowExW(0, WC_COMBOBOXW, NULL,
+                                             WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                             0, 0, ScaleDpi(240), ScaleDpi(200), DetailsHandle,
+                                             (HMENU)COMBO_DETAILS_VERSION, GetModuleHandle(NULL), NULL);
     g_OriginalDetailsProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
         DetailsHandle, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(DetailsContainerProc)));
 
@@ -4086,6 +4590,7 @@ static VOID WINAPI GuiAddElements(HWND WindowHandle) {
     SendMessageW(g_ListViewHandle, WM_SETFONT, (WPARAM)UiFont, TRUE);
     SendMessageW(g_DetailsName, WM_SETFONT, (WPARAM)UiFont, TRUE);
     SendMessageW(g_DetailsVersion, WM_SETFONT, (WPARAM)UiFont, TRUE);
+    SendMessageW(g_DetailsVersionCombo, WM_SETFONT, (WPARAM)UiFont, TRUE);
     SendMessageW(g_DetailsDescription, WM_SETFONT, (WPARAM)UiFont, TRUE);
     SendMessageW(g_DetailsScreenshot, WM_SETFONT, (WPARAM)UiFont, TRUE);
     SendMessageW(g_ScreenshotNextButton, WM_SETFONT, (WPARAM)UiFont, TRUE);
@@ -4205,7 +4710,39 @@ DWORD TbPad = (DWORD)SendMessageW(g_ToolbarHandle, TB_GETPADDING, 0, 0);
 
     MoveWindow(g_DetailsIcon, DetailsX, DetailsY + ScaleDpi(2), ScaleDpi(48), ScaleDpi(48), TRUE);
     MoveWindow(g_DetailsName, DetailsX + ScaleDpi(62), DetailsY, TextWidth, ScaleDpi(24), TRUE);
-    MoveWindow(g_DetailsVersion, DetailsX + ScaleDpi(62), DetailsY + ScaleDpi(28), TextWidth, ScaleDpi(24), TRUE);
+    bool showVersionCombo = DetailsVisible && g_DetailsHasVersionCombo &&
+                            (g_AppListMode == AppListMode_Available ||
+                             g_AppListMode == AppListMode_SelectedForInstall);
+    if (showVersionCombo && g_DetailsVersionCombo) {
+        INT labelW = ScaleDpi(64);
+        HDC dc = GetDC(g_DetailsVersion);
+        if (dc) {
+            HFONT fnt = (HFONT)SendMessageW(g_DetailsVersion, WM_GETFONT, 0, 0);
+            HGDIOBJ prevFnt = fnt ? SelectObject(dc, fnt) : NULL;
+            WCHAR lblBuf[128] = L"";
+            int lblLen = GetWindowTextW(g_DetailsVersion, lblBuf, ARRAYSIZE(lblBuf));
+            SIZE sz = {};
+            if (lblLen > 0 && GetTextExtentPoint32W(dc, lblBuf, lblLen, &sz))
+                labelW = sz.cx + ScaleDpi(4);
+            if (prevFnt) SelectObject(dc, prevFnt);
+            ReleaseDC(g_DetailsVersion, dc);
+        }
+        if (labelW < ScaleDpi(48)) labelW = ScaleDpi(48);
+        if (labelW > ScaleDpi(120)) labelW = ScaleDpi(120);
+        INT gap = ScaleDpi(6);
+        INT comboW = TextWidth - labelW - gap;
+        if (comboW > ScaleDpi(320)) comboW = ScaleDpi(320);
+        if (comboW < ScaleDpi(120)) comboW = ScaleDpi(120);
+        MoveWindow(g_DetailsVersion, DetailsX + ScaleDpi(62), DetailsY + ScaleDpi(28),
+                   labelW, ScaleDpi(24), TRUE);
+        MoveWindow(g_DetailsVersionCombo, DetailsX + ScaleDpi(62) + labelW + gap,
+                   DetailsY + ScaleDpi(25), comboW, ScaleDpi(200), TRUE);
+        ShowWindow(g_DetailsVersionCombo, SW_SHOW);
+    } else {
+        MoveWindow(g_DetailsVersion, DetailsX + ScaleDpi(62), DetailsY + ScaleDpi(28),
+                   TextWidth, ScaleDpi(24), TRUE);
+        if (g_DetailsVersionCombo) ShowWindow(g_DetailsVersionCombo, SW_HIDE);
+    }
     MoveWindow(g_DetailsDescription, DetailsX + ScaleDpi(62), DetailsY + ScaleDpi(56),
                TextWidth, DescriptionHeight, TRUE);
     MoveWindow(g_DetailsOpenButton, RightX + RightWidth - ScaleDpi(40) - ScaleDpi(180) - ScaleDpi(8),
@@ -4480,6 +5017,46 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             break;
         }
 
+        case WM_APP_DISTRIBUTIONS_LOADED: {
+            std::unique_ptr<AppDistributionsMessage> msg(
+                reinterpret_cast<AppDistributionsMessage*>(lParam));
+            if (msg && !msg->dists.empty()) {
+                g_AppDistributionsCache[msg->appId] = msg->dists;
+                if (msg->appId == g_DetailsAppId && g_DetailsVisible &&
+                    (g_AppListMode == AppListMode_Available ||
+                     g_AppListMode == AppListMode_SelectedForInstall)) {
+                    ApplyDetailsDistributions(msg->appId, msg->dists);
+                }
+            }
+            break;
+        }
+
+        case WM_CHOOSE_DISTRIBUTION: {
+            ChooseDistributionRequest* req =
+                reinterpret_cast<ChooseDistributionRequest*>(lParam);
+            if (req) {
+                HWND owner = (g_InstallDialog && IsWindowVisible(g_InstallDialog))
+                                 ? g_InstallDialog : Hwnd;
+                ShowDistributionPickerDialog(owner, *req);
+                if (!req->cancelled && req->chosenDistId > 0) {
+                    int idx = FindDistributionIndexById(req->options, req->chosenDistId);
+                    if (idx >= 0) {
+                        SyncSelectedDistributionToUi(req->appId, req->options[(size_t)idx]);
+                        if (req->appId == g_DetailsAppId && g_DetailsVisible &&
+                            g_DetailsVersionCombo && g_DetailsHasVersionCombo) {
+                            int comboIdx = FindDistributionIndexById(g_DetailsDistributions, req->chosenDistId);
+                            if (comboIdx >= 0) {
+                                g_SyncingVersionCombo = true;
+                                SendMessageW(g_DetailsVersionCombo, CB_SETCURSEL, (WPARAM)comboIdx, 0);
+                                g_SyncingVersionCombo = false;
+                            }
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+
         case WM_INSTALL_COMPLETE: {
             g_StatusProgressDeterminate = false;
             if (g_AppListMode == AppListMode_InstalledViaLuna) {
@@ -4561,8 +5138,13 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             g_AppRowIndex.clear();
             g_AppImageIndex.clear();
             for (size_t index = 0; index < g_Apps.size(); ++index) {
-                if (!g_Apps[index].version.empty())
+                if (g_SelectedDistributionIds.find(g_Apps[index].id) != g_SelectedDistributionIds.end()) {
+                    std::map<int, std::wstring>::const_iterator vit = g_AppVersions.find(g_Apps[index].id);
+                    if (vit != g_AppVersions.end() && !vit->second.empty())
+                        g_Apps[index].version = vit->second;
+                } else if (!g_Apps[index].version.empty()) {
                     g_AppVersions[g_Apps[index].id] = g_Apps[index].version;
+                }
                 g_AppRowIndex[g_Apps[index].id] = (INT)index;
             }
             SendMessageW(g_ListViewHandle, WM_SETREDRAW, FALSE, 0);
@@ -4646,8 +5228,13 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 ListView_SetItemCount(g_ListViewHandle, (INT)g_Apps.size());
                 g_SyncingChecks = true;
                 for (size_t index = oldCount; index < g_Apps.size(); ++index) {
-                    if (!g_Apps[index].version.empty())
+                    if (g_SelectedDistributionIds.find(g_Apps[index].id) != g_SelectedDistributionIds.end()) {
+                        std::map<int, std::wstring>::const_iterator vit = g_AppVersions.find(g_Apps[index].id);
+                        if (vit != g_AppVersions.end() && !vit->second.empty())
+                            g_Apps[index].version = vit->second;
+                    } else if (!g_Apps[index].version.empty()) {
                         g_AppVersions[g_Apps[index].id] = g_Apps[index].version;
+                    }
                     g_AppRowIndex[g_Apps[index].id] = (INT)index;
                     AddListViewRow(g_ListViewHandle, (INT)index, g_Apps[index], 0);
                 }
@@ -4657,8 +5244,13 @@ LRESULT CALLBACK WindowProc(HWND Hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 g_AppRowIndex.clear();
                 g_AppImageIndex.clear();
                 for (size_t index = 0; index < g_Apps.size(); ++index) {
-                    if (!g_Apps[index].version.empty())
+                    if (g_SelectedDistributionIds.find(g_Apps[index].id) != g_SelectedDistributionIds.end()) {
+                        std::map<int, std::wstring>::const_iterator vit = g_AppVersions.find(g_Apps[index].id);
+                        if (vit != g_AppVersions.end() && !vit->second.empty())
+                            g_Apps[index].version = vit->second;
+                    } else if (!g_Apps[index].version.empty()) {
                         g_AppVersions[g_Apps[index].id] = g_Apps[index].version;
+                    }
                     g_AppRowIndex[g_Apps[index].id] = (INT)index;
                 }
                 ListView_DeleteAllItems(g_ListViewHandle);

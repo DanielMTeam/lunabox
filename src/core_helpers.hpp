@@ -289,6 +289,143 @@ inline std::wstring FirstDownloadableDistribution(const std::wstring& json,
     return fallback;
 }
 
+inline std::wstring PlatformDisplayName(const std::wstring& code);
+
+struct DistributionInfo {
+    int id;
+    std::wstring version;
+    std::wstring downloadUrl;
+    std::wstring published;
+    std::wstring manifestType;
+    std::wstring archivePath;
+    std::vector<std::wstring> platformCodes;
+    std::wstring platformLabel;
+    std::wstring rawJson;
+    DistributionInfo() : id(0) {}
+};
+
+inline std::vector<DistributionInfo> ParseDistributions(const std::wstring& json) {
+    std::vector<DistributionInfo> list;
+    size_t searchPos = 0;
+    while ((searchPos = json.find(L"\"results\"", searchPos)) != std::wstring::npos) {
+        size_t arrayOpen = json.find(L'[', searchPos + 9);
+        if (arrayOpen == std::wstring::npos) break;
+        size_t arrayClose = MatchJsonBrace(json, arrayOpen);
+        if (arrayClose == std::wstring::npos) break;
+        size_t position = arrayOpen + 1;
+        while (position < arrayClose) {
+            size_t begin = json.find(L'{', position);
+            if (begin == std::wstring::npos || begin >= arrayClose) break;
+            size_t end = MatchJsonBrace(json, begin);
+            if (end == std::wstring::npos || end > arrayClose) break;
+            std::wstring item = json.substr(begin, end - begin + 1);
+            std::wstring dl = JsonString(item, L"download_url");
+            if (!dl.empty()) {
+                DistributionInfo d;
+                d.id = JsonInteger(item, L"id");
+                d.version = JsonString(item, L"version");
+                d.downloadUrl = std::move(dl);
+                std::wstring pub = JsonString(item, L"published");
+                d.published = pub.size() >= 10 ? pub.substr(0, 10) : pub;
+                std::wstring manifest = JsonObject(item, L"lunabox_manifest");
+                if (!manifest.empty()) {
+                    d.manifestType = JsonString(manifest, L"type");
+                    d.archivePath = JsonString(manifest, L"path");
+                }
+                size_t platsPos = item.find(L"\"platforms\"");
+                if (platsPos != std::wstring::npos) {
+                    size_t pOpen = item.find(L'[', platsPos + 11);
+                    if (pOpen != std::wstring::npos) {
+                        size_t pClose = MatchJsonBrace(item, pOpen);
+                        if (pClose != std::wstring::npos) {
+                            size_t pCur = pOpen + 1;
+                            while (pCur < pClose) {
+                                size_t pb = item.find(L'{', pCur);
+                                if (pb == std::wstring::npos || pb >= pClose) break;
+                                size_t pe = MatchJsonBrace(item, pb);
+                                if (pe == std::wstring::npos || pe > pClose) break;
+                                std::wstring pObj = item.substr(pb, pe - pb + 1);
+                                std::wstring code = JsonString(pObj, L"code");
+                                if (!code.empty()) {
+                                    bool dup = false;
+                                    for (const auto& ex : d.platformCodes) {
+                                        if (EqualsIgnoreCase(ex, code)) { dup = true; break; }
+                                    }
+                                    if (!dup) d.platformCodes.push_back(code);
+                                }
+                                pCur = pe + 1;
+                            }
+                        }
+                    }
+                }
+                std::wstring singlePlat = JsonObject(item, L"platform");
+                if (!singlePlat.empty()) {
+                    std::wstring code = JsonString(singlePlat, L"code");
+                    if (!code.empty()) {
+                        bool dup = false;
+                        for (const auto& ex : d.platformCodes) {
+                            if (EqualsIgnoreCase(ex, code)) { dup = true; break; }
+                        }
+                        if (!dup) d.platformCodes.push_back(code);
+                    }
+                }
+                for (size_t pi = 0; pi < d.platformCodes.size(); ++pi) {
+                    if (pi > 0) d.platformLabel += L", ";
+                    d.platformLabel += PlatformDisplayName(d.platformCodes[pi]);
+                }
+                d.rawJson = std::move(item);
+                list.push_back(std::move(d));
+            }
+            position = end + 1;
+        }
+        searchPos = arrayClose + 1;
+    }
+    return list;
+}
+
+inline std::vector<DistributionInfo> FilterDistributionsForPlatform(
+    const std::vector<DistributionInfo>& all, const std::wstring& platformCode) {
+    if (platformCode.empty()) return all;
+    std::vector<DistributionInfo> filtered;
+    for (const DistributionInfo& d : all) {
+        bool matches = false;
+        for (const std::wstring& code : d.platformCodes) {
+            if (EqualsIgnoreCase(code, platformCode)) {
+                matches = true;
+                break;
+            }
+        }
+        if (!matches && DistributionMatchesPlatform(d.rawJson, platformCode))
+            matches = true;
+        if (matches) filtered.push_back(d);
+    }
+    return filtered.empty() ? all : filtered;
+}
+
+inline int FindDistributionIndexById(const std::vector<DistributionInfo>& dists, int distId) {
+    if (distId <= 0) return -1;
+    for (size_t i = 0; i < dists.size(); ++i) {
+        if (dists[i].id == distId) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+inline std::wstring FormatDistributionComboLabel(const DistributionInfo& dist,
+                                                 const std::wstring& typeLabel,
+                                                 bool includePlatform) {
+    std::wstring label = dist.version.empty() ? (L"#" + std::to_wstring(dist.id)) : dist.version;
+    std::wstring suffix;
+    if (!typeLabel.empty()) suffix = typeLabel;
+    if (includePlatform && !dist.platformLabel.empty()) {
+        if (!suffix.empty()) suffix += L", ";
+        suffix += dist.platformLabel;
+    }
+    if (!suffix.empty()) {
+        label += L"  [" + suffix + L"]";
+    }
+    return label;
+}
+
 inline bool SafeArchivePath(std::wstring& path) {
     for (wchar_t& character : path)
         if (character == L'/') character = L'\\';

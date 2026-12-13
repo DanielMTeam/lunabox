@@ -416,6 +416,71 @@ void TestMarkdownConverters() {
     EXPECT(ruRtf.find("{\\b \\u1055?") != std::string::npos);
 }
 
+void TestDistributionParsingAndFiltering() {
+    const std::wstring json =
+        L"{\"count\":4,\"next\":null,\"previous\":null,\"results\":["
+        L"{\"id\":100,\"app\":151,\"version\":\"0.9\",\"download_url\":null,\"published\":\"2026-01-01T00:00:00Z\","
+        L"\"lunabox_manifest\":null,\"platform\":{\"id\":1,\"code\":\"windows_xp\"}},"
+        L"{\"id\":4661,\"app\":151,\"version\":\"2.7.15\",\"download_url\":\"https://api.lunastore.app/v3/distributions/4661/download/\","
+        L"\"published\":\"2026-11-20T14:43:53Z\",\"lunabox_manifest\":{\"path\":\"\",\"type\":\"installer\"},"
+        L"\"platform\":{\"id\":1,\"code\":\"windows_xp\"},\"platforms\":[{\"id\":1,\"code\":\"windows_xp\"}]},"
+        L"{\"id\":4660,\"app\":151,\"version\":\"2.7.15 (x64)\",\"download_url\":\"https://api.lunastore.app/v3/distributions/4660/download/\","
+        L"\"published\":\"2026-11-20T14:43:53Z\",\"lunabox_manifest\":{\"path\":\"app.exe\",\"type\":\"program\"},"
+        L"\"platform\":{\"id\":1,\"code\":\"windows_xp\"},\"platforms\":[{\"id\":1,\"code\":\"windows_xp\"},{\"id\":2,\"code\":\"windows_7\"}]},"
+        L"{\"id\":4462,\"app\":151,\"version\":\"3.4.3\",\"download_url\":\"https://api.lunastore.app/v3/distributions/4462/download/\","
+        L"\"published\":\"2026-11-21T09:00:00Z\",\"lunabox_manifest\":null,"
+        L"\"platform\":{\"id\":2,\"code\":\"windows_7\"}}"
+        L"]}";
+
+    std::vector<DistributionInfo> parsed = ParseDistributions(json);
+    EXPECT(parsed.size() == 3);
+    if (parsed.size() == 3) {
+        EXPECT(parsed[0].id == 4661);
+        EXPECT(parsed[0].version == L"2.7.15");
+        EXPECT(parsed[0].published == L"2026-11-20");
+        EXPECT(parsed[0].manifestType == L"installer");
+        EXPECT(parsed[0].platformLabel == L"Windows XP");
+
+        EXPECT(parsed[1].id == 4660);
+        EXPECT(parsed[1].manifestType == L"program");
+        EXPECT(parsed[1].archivePath == L"app.exe");
+        EXPECT(parsed[1].platformCodes.size() == 2);
+        EXPECT(parsed[1].platformLabel == L"Windows XP, Windows 7");
+
+        EXPECT(parsed[2].id == 4462);
+        EXPECT(parsed[2].manifestType.empty());
+        EXPECT(parsed[2].platformLabel == L"Windows 7");
+    }
+
+    std::vector<DistributionInfo> xpList = FilterDistributionsForPlatform(parsed, L"windows_xp");
+    EXPECT(xpList.size() == 2);
+    if (xpList.size() == 2) {
+        EXPECT(xpList[0].id == 4661);
+        EXPECT(xpList[1].id == 4660);
+    }
+
+    std::vector<DistributionInfo> win7List = FilterDistributionsForPlatform(parsed, L"windows_7");
+    EXPECT(win7List.size() == 2);
+    if (win7List.size() == 2) {
+        EXPECT(win7List[0].id == 4660);
+        EXPECT(win7List[1].id == 4462);
+    }
+
+    // All platforms returns everything
+    EXPECT(FilterDistributionsForPlatform(parsed, L"").size() == 3);
+
+    // Fallback when no distributions match requested platform
+    EXPECT(FilterDistributionsForPlatform(parsed, L"windows_vista").size() == 3);
+
+    EXPECT(FindDistributionIndexById(parsed, 4660) == 1);
+    EXPECT(FindDistributionIndexById(parsed, 9999) == -1);
+    EXPECT(FindDistributionIndexById(parsed, 0) == -1);
+
+    EXPECT(FormatDistributionComboLabel(parsed[0], L"Installer", false) == L"2.7.15  [Installer]");
+    EXPECT(FormatDistributionComboLabel(parsed[0], L"", false) == L"2.7.15");
+    EXPECT(FormatDistributionComboLabel(parsed[2], L"Installer", true) == L"3.4.3  [Installer, Windows 7]");
+}
+
 } // namespace
 
 int main() {
@@ -428,6 +493,7 @@ int main() {
     TestPlatformDetectionAndFiltering();
     TestPaginationHelpers();
     TestMarkdownConverters();
+    TestDistributionParsingAndFiltering();
 
     std::printf("LunaBox unit tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
