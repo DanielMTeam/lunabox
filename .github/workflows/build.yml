@@ -66,7 +66,7 @@ jobs:
             VER_PATCH="${BASH_REMATCH[4]:-0}"
             VER_STR="${VER_MAJOR}.${VER_MINOR}.${VER_PATCH}.0"
             echo "Stamping release version: ${VER_STR}"
-            WINDRES_FLAGS="-DLUNABOX_VER_MAJOR=${VER_MAJOR} -DLUNABOX_VER_MINOR=${VER_MINOR} -DLUNABOX_VER_PATCH=${VER_PATCH} -DLUNABOX_VER_STR=\\\"${VER_STR}\\\""
+            WINDRES_FLAGS="-DLUNABOX_VER_MAJOR=${VER_MAJOR} -DLUNABOX_VER_MINOR=${VER_MINOR} -DLUNABOX_VER_PATCH=${VER_PATCH}"
           fi
           make -C src fullbuild WINDRES_FLAGS="$WINDRES_FLAGS"
 
